@@ -8,6 +8,16 @@ return [
         ['name' => 'orders.cancel', 'label' => 'Cancelar'],
         ['name' => 'orders.collect', 'label' => 'Registrar pagos'],
     ],
+    'Presupuestos' => [
+        ['name' => 'budgets.view', 'label' => 'Ver'],
+        ['name' => 'budgets.create', 'label' => 'Crear'],
+        ['name' => 'budgets.update', 'label' => 'Editar'],
+        ['name' => 'budgets.issue', 'label' => 'Emitir'],
+        ['name' => 'budgets.cancel', 'label' => 'Cancelar'],
+        ['name' => 'budgets.convert', 'label' => 'Convertir'],
+        ['name' => 'budgets.print', 'label' => 'Imprimir'],
+        ['name' => 'budgets.override_expiration', 'label' => 'Autorizar vencidos'],
+    ],
     'Punto de Venta' => [
         ['name' => 'pos.view', 'label' => 'Ver'],
         ['name' => 'pos.create', 'label' => 'Registrar operaciones'],

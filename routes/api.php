@@ -17,6 +17,7 @@ use App\Http\Controllers\Api\V1\Driver\DriverRouteController;
 use App\Http\Controllers\Api\V1\Driver\DriverStopController;
 use App\Http\Controllers\Api\V1\GeocodingController;
 use App\Http\Controllers\Api\V1\Store\BrandController;
+use App\Http\Controllers\Api\V1\Store\BudgetController;
 use App\Http\Controllers\Api\V1\Store\CashSessionController;
 use App\Http\Controllers\Api\V1\Store\CategoryController;
 use App\Http\Controllers\Api\V1\Store\CommercialOperationController;
@@ -260,6 +261,21 @@ Route::prefix('v1')->group(function () {
 
             Route::get('permissions/catalog', [PermissionCatalogController::class, 'index'])->name('store.permissions.catalog');
 
+            Route::middleware('feature:budgets')->prefix('budgets')->group(function () {
+                Route::post('preview', [BudgetController::class, 'preview'])->middleware('permission:budgets.create|budgets.update');
+                Route::get('', [BudgetController::class, 'index'])->middleware('permission:budgets.view');
+                Route::post('', [BudgetController::class, 'store'])->middleware('permission:budgets.create');
+                Route::get('{budget}/revisions', [BudgetController::class, 'revisions'])->middleware('permission:budgets.view');
+                Route::get('{budget}/revisions/{revision}', [BudgetController::class, 'revision'])->middleware('permission:budgets.view');
+                Route::get('{budget}', [BudgetController::class, 'show'])->middleware('permission:budgets.view');
+                Route::put('{budget}', [BudgetController::class, 'update'])->middleware('permission:budgets.update');
+                Route::post('{budget}/issue', [BudgetController::class, 'issue'])->middleware('permission:budgets.issue');
+                Route::post('{budget}/revise', [BudgetController::class, 'revise'])->middleware('permission:budgets.update');
+                Route::post('{budget}/abandon', [BudgetController::class, 'abandon'])->middleware('permission:budgets.update');
+                Route::patch('{budget}/customer', [BudgetController::class, 'associateCustomer'])->middleware('permission:budgets.update');
+                Route::post('{budget}/cancel', [BudgetController::class, 'cancel'])->middleware('permission:budgets.cancel');
+            });
+
             Route::get('reports/summary', ReportsSummaryController::class)
                 ->middleware('feature:reports')
                 ->middleware('permission:reports.view')
@@ -325,10 +341,10 @@ Route::prefix('v1')->group(function () {
             // caller can perform. They deliberately do not grant inventory,
             // customer or price-list administration.
             Route::get('operations/products/search', CommercialProductCatalogController::class)
-                ->middleware('permission:pos.view|orders.create|orders.edit')
+                ->middleware('permission:pos.view|orders.create|orders.edit|budgets.create|budgets.update')
                 ->name('store.operations.products.search');
             Route::get('operations/products/{id}', CommercialProductDetailController::class)
-                ->middleware('permission:pos.view|orders.create|orders.edit')
+                ->middleware('permission:pos.view|orders.create|orders.edit|budgets.create|budgets.update')
                 ->name('store.operations.products.show');
             Route::get('operations/payment-methods', [StorePaymentMethodController::class, 'commercialIndex'])
                 ->middleware('permission:pos.create|orders.collect')

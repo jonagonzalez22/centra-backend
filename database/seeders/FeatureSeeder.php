@@ -21,6 +21,7 @@ class FeatureSeeder extends Seeder
             ['code' => 'store_settings', 'name' => 'Configuraciones de tienda', 'description' => 'Acceso a las configuraciones operativas propias de una tienda.'],
             ['code' => 'payment_methods', 'name' => 'Métodos de pago', 'description' => 'Modulo para metodos de pagos.'],
             ['code' => 'orders', 'name' => 'Pedidos', 'description' => 'Gestión comercial de pedidos.'],
+            ['code' => 'budgets', 'name' => 'Presupuestos', 'description' => 'Gestión comercial de presupuestos.'],
             ['code' => 'geography', 'name' => 'Geografia', 'description' => 'Data referente a la geografia.'],
             ['code' => 'categories', 'name' => 'Categorias', 'description' => 'Categoría de los productos.'],
             ['code' => 'cash', 'name' => 'Caja', 'description' => 'Modulos de caja.'],

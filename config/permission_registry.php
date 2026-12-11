@@ -23,6 +23,7 @@ $store = [
     'cash' => ['cash.view', 'cash.open', 'cash.submit', 'cash.close'],
     'financial_incidents' => ['financial_incidents.view', 'financial_incidents.manage'],
     'orders' => ['orders.view', 'orders.create', 'orders.edit', 'orders.cancel', 'orders.collect'],
+    'budgets' => ['budgets.view', 'budgets.create', 'budgets.update', 'budgets.issue', 'budgets.cancel', 'budgets.convert', 'budgets.print', 'budgets.override_expiration'],
     'pos_extra' => ['sales_history.view', 'sales_history.print', 'sales.cancel', 'price_lists.view', 'price_lists.create', 'price_lists.edit', 'price_lists.delete', 'price_lists.export', 'payments.view', 'payments.reverse'],
     'multi_user' => ['store_users.view', 'store_users.create', 'store_users.edit', 'store_users.delete'],
     'store_settings' => ['store_payment_methods.view', 'store_payment_methods.configure'],
