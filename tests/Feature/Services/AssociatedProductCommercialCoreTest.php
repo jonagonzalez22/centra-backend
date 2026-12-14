@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Resources\CommercialOperationResource;
 use App\Models\Category;
 use App\Models\CommercialOperation;
 use App\Models\Customer;
@@ -196,6 +197,40 @@ test('an order increase captures the current factor in its new line while preser
         ->and($lines)->toHaveCount(2)
         ->and($lines->first()->stock_consumption_quantity)->toBe('5.0000')
         ->and($lines->last()->stock_consumption_quantity)->toBe('4.0000');
+});
+
+test('individual quantity PATCH preserves physical snapshots across increases and releases each line by its own factor', function () {
+    $source = associatedCoreProduct($this, ['stock' => '30.0000']);
+    $newSource = associatedCoreProduct($this, ['stock' => '30.0000']);
+    $child = associatedCoreChild($this, $source, '5.0000');
+    $order = createAssociatedCoreOperation($this, 'order', [
+        ['product_id' => $child->id, 'quantity' => '2.0000', 'price' => '10.00'],
+    ]);
+    $historicalLine = $order->items()->sole();
+
+    $child->update(['stock_source_product_id' => $newSource->id, 'stock_consumption_quantity' => '4.0000']);
+    $increment = app(OrderItemEditService::class)->updateItemQuantity($order, $historicalLine, '3.0000', $this->user);
+
+    expect($source->fresh()->stock_reserved)->toBe('10.0000')
+        ->and($newSource->fresh()->stock_reserved)->toBe('4.0000')
+        ->and($historicalLine->fresh()->quantity)->toBe('2.0000')
+        ->and($historicalLine->fresh()->stock_source_product_id)->toBe($source->id)
+        ->and($historicalLine->fresh()->stock_consumption_quantity)->toBe('5.0000')
+        ->and($increment->quantity)->toBe('1.0000')
+        ->and($increment->stock_source_product_id)->toBe($newSource->id)
+        ->and($increment->stock_consumption_quantity)->toBe('4.0000');
+
+    $responseItems = CommercialOperationResource::make($order->fresh()->load('items.product.stockMeasurementUnit'))
+        ->resolve()['items'];
+    expect($responseItems)->toHaveCount(2);
+
+    app(OrderItemEditService::class)->updateItemQuantity($order, $historicalLine, '1.0000', $this->user);
+    expect($source->fresh()->stock_reserved)->toBe('5.0000')
+        ->and($newSource->fresh()->stock_reserved)->toBe('4.0000');
+
+    app(CommercialOperationService::class)->cancel($order->fresh(), 'customer_cancelled', null, $this->user);
+    expect($source->fresh()->stock_reserved)->toBe('0.0000')
+        ->and($newSource->fresh()->stock_reserved)->toBe('0.0000');
 });
 
 test('order edits reject aggregate increases from children sharing a source without partial reservations', function () {

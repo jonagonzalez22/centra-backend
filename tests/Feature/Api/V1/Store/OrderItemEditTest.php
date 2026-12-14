@@ -269,7 +269,7 @@ describe('PUT /api/v1/store/orders/{order} — item editing', function () {
         $wholesale = PriceList::factory()->create(['store_id' => $this->store->id, 'name' => 'Mayorista', 'discount_percentage' => '10.00']);
         $common = editableOrderLine($order, $this->productA, 1, 100);
 
-        $this->actingAs($this->user, 'sanctum')
+        $addedResponse = $this->actingAs($this->user, 'sanctum')
             ->postJson("/api/v1/store/orders/{$order->id}/items", [
                 'product_id' => $this->productA->id,
                 'quantity' => '1',
@@ -277,18 +277,26 @@ describe('PUT /api/v1/store/orders/{order} — item editing', function () {
             ])
             ->assertOk()
             ->assertJsonCount(2, 'data.items');
+        $addedItemIds = collect($addedResponse->json('data.items'))->pluck('id')->sort()->values()->all();
 
-        $this->actingAs($this->user, 'sanctum')
+        $updatedResponse = $this->actingAs($this->user, 'sanctum')
             ->patchJson("/api/v1/store/orders/{$order->id}/items/{$common->id}/price-list", [
                 'price_list_id' => $wholesale->id,
             ])
             ->assertOk()
-            ->assertJsonCount(1, 'data.items');
+            ->assertJsonCount(2, 'data.items')
+            ->assertJsonPath('data.items.0.price_list_id', $wholesale->id)
+            ->assertJsonPath('data.items.1.price_list_id', $wholesale->id);
 
-        $line = OperationItem::where('operation_id', $order->id)->sole();
-        expect($line->quantity)->toBe('2.0000')
-            ->and($line->price_list_id)->toBe($wholesale->id)
-            ->and($line->discount_amount)->toBe('20.00');
+        $updatedItemIds = collect($updatedResponse->json('data.items'))
+            ->pluck('id')->sort()->values()->all();
+        expect($updatedItemIds)->toBe($addedItemIds);
+
+        $lines = OperationItem::where('operation_id', $order->id)->get();
+        expect($lines)->toHaveCount(2)
+            ->and($lines->every(fn (OperationItem $line): bool => $line->price_list_id === $wholesale->id))->toBeTrue()
+            ->and($lines->sum(fn (OperationItem $line): float => (float) $line->discount_amount))->toBe(20.0)
+            ->and($lines->sum(fn (OperationItem $line): float => (float) $line->quantity))->toBe(2.0);
     });
 
     test('PATCH quantity mutates only the selected operation item and preserves pricing snapshots', function () {
@@ -627,6 +635,98 @@ describe('PUT /api/v1/store/orders/{order} — item editing', function () {
         expect((float) $order->fresh()->total)->toBe(500.0);
     });
 
+    test('PATCH and DELETE reject totals below active payments and preserve order and reservations', function () {
+        $order = editableOrder($this->store, $this->user, $this->customer);
+        $line = editableOrderLine($order, $this->productA, 10, 100);
+        $paymentMethod = PaymentMethod::factory()->create();
+        $storePaymentMethod = StorePaymentMethod::factory()->create([
+            'store_id' => $this->store->id,
+            'payment_method_id' => $paymentMethod->id,
+        ]);
+        OperationPayment::factory()->create([
+            'operation_id' => $order->id,
+            'store_payment_method_id' => $storePaymentMethod->id,
+            'amount' => '600.00',
+            'status' => 'active',
+        ]);
+
+        $this->actingAs($this->user, 'sanctum')->patchJson("/api/v1/store/orders/{$order->id}/items/{$line->id}", ['quantity' => 5])
+            ->assertStatus(422)->assertJsonValidationErrors('items');
+        expect($line->fresh()->quantity)->toBe('10.0000')
+            ->and($this->productA->fresh()->stock_reserved)->toBe('10.0000');
+
+        $this->actingAs($this->user, 'sanctum')->deleteJson("/api/v1/store/orders/{$order->id}/items/{$line->id}")
+            ->assertStatus(422)->assertJsonValidationErrors('items');
+        expect($line->fresh())->not->toBeNull()
+            ->and($this->productA->fresh()->stock_reserved)->toBe('10.0000');
+    });
+
+    test('add item rejects an order already above its active payments only after exact decimal total validation', function () {
+        $this->productA->update(['price' => '10.05', 'stock_reserved' => '1.0000']);
+        $order = editableOrder($this->store, $this->user, $this->customer);
+        $line = editableOrderLine($order, $this->productA, 1, 10.05);
+        $paymentMethod = PaymentMethod::factory()->create();
+        $storePaymentMethod = StorePaymentMethod::factory()->create([
+            'store_id' => $this->store->id,
+            'payment_method_id' => $paymentMethod->id,
+        ]);
+        OperationPayment::factory()->create([
+            'operation_id' => $order->id,
+            'store_payment_method_id' => $storePaymentMethod->id,
+            'amount' => '20.11',
+            'status' => 'active',
+        ]);
+
+        $this->actingAs($this->user, 'sanctum')->postJson("/api/v1/store/orders/{$order->id}/items", [
+            'product_id' => $this->productA->id,
+            'quantity' => '1',
+        ])->assertStatus(422)->assertJsonValidationErrors('items');
+
+        expect($line->fresh()->quantity)->toBe('1.0000')
+            ->and($this->productA->fresh()->stock_reserved)->toBe('1.0000');
+    });
+
+    test('changing price list cannot reduce the total below active payments', function () {
+        $order = editableOrder($this->store, $this->user, $this->customer);
+        $line = editableOrderLine($order, $this->productA, 1, 100);
+        $freeList = PriceList::factory()->create([
+            'store_id' => $this->store->id,
+            'name' => 'Bonificación total',
+            'discount_percentage' => '100.00',
+        ]);
+        $paymentMethod = PaymentMethod::factory()->create();
+        $storePaymentMethod = StorePaymentMethod::factory()->create([
+            'store_id' => $this->store->id,
+            'payment_method_id' => $paymentMethod->id,
+        ]);
+        OperationPayment::factory()->create([
+            'operation_id' => $order->id,
+            'store_payment_method_id' => $storePaymentMethod->id,
+            'amount' => '50.00',
+            'status' => 'active',
+        ]);
+
+        $this->actingAs($this->user, 'sanctum')->patchJson("/api/v1/store/orders/{$order->id}/items/{$line->id}/price-list", [
+            'price_list_id' => $freeList->id,
+        ])->assertStatus(422)->assertJsonValidationErrors('items');
+
+        expect($line->fresh()->price_list_id)->toBeNull()
+            ->and($line->fresh()->discount_amount)->toBe('0.00')
+            ->and($this->productA->fresh()->stock_reserved)->toBe('10.0000');
+    });
+
+    test('grouped PUT rejects ambiguity across historical prices instead of choosing one', function () {
+        $order = editableOrder($this->store, $this->user, $this->customer);
+        editableOrderLine($order, $this->productA, 2, 100);
+        editableOrderLine($order, $this->productA, 2, 120);
+
+        updateEditableOrder($this->user, $order, [orderPayloadItem($this->productA, 5)])
+            ->assertStatus(422)->assertJsonValidationErrors('items');
+
+        expect($order->items()->orderBy('price')->pluck('quantity')->all())->toBe(['2.0000', '2.0000'])
+            ->and($order->items()->orderBy('price')->pluck('price')->all())->toBe(['100.00', '120.00']);
+    });
+
     test('blocks terminal statuses and active extra sales but not completed allocations', function (string $status) {
         $order = editableOrder($this->store, $this->user, $this->customer, ['status' => $status]);
         editableOrderLine($order, $this->productA, 10);
@@ -693,5 +793,60 @@ describe('PUT /api/v1/store/orders/{order} — item editing', function () {
 
         updateEditableOrder($unauthorizedUser, $order, [orderPayloadItem($this->productA, 11)])
             ->assertForbidden();
+    });
+
+    test('records exact snapshots for each individual item mutation', function () {
+        $this->productA->update(['price' => '10.05']);
+        $order = editableOrder($this->store, $this->user, $this->customer);
+        $line = editableOrderLine($order, $this->productA, 2, 10.05, 1.25, 0.50);
+        $list = PriceList::factory()->create([
+            'store_id' => $this->store->id,
+            'name' => 'Mayorista',
+            'discount_percentage' => '10.00',
+        ]);
+
+        $this->actingAs($this->user, 'sanctum')->postJson("/api/v1/store/orders/{$order->id}/items", [
+            'product_id' => $this->productB->id,
+            'quantity' => '1',
+        ])->assertOk();
+        $this->actingAs($this->user, 'sanctum')->patchJson("/api/v1/store/orders/{$order->id}/items/{$line->id}", [
+            'quantity' => '3',
+        ])->assertOk();
+        $this->actingAs($this->user, 'sanctum')->patchJson("/api/v1/store/orders/{$order->id}/items/{$line->id}/price-list", [
+            'price_list_id' => $list->id,
+        ])->assertOk();
+        $added = $order->items()->where('product_id', $this->productB->id)->sole();
+        $this->actingAs($this->user, 'sanctum')->deleteJson("/api/v1/store/orders/{$order->id}/items/{$added->id}")->assertOk();
+
+        $events = CommercialOperationEvent::where('operation_id', $order->id)->get()->keyBy('event_type');
+        expect($events)->toHaveCount(4)
+            ->and($events['order_item_added']->user_id)->toBe($this->user->id)
+            ->and($events['order_item_added']->metadata['items'][0]['new']['quantity'])->toBe('1.0000')
+            ->and($events['order_item_quantity_changed']->metadata['items'][0]['previous']['quantity'])->toBe('2.0000')
+            ->and($events['order_item_quantity_changed']->metadata['items'][0]['new']['quantity'])->toBe('3.0000')
+            ->and($events['order_item_quantity_changed']->metadata['items'][0]['previous']['unit_price'])->toBe('10.05')
+            ->and($events['order_item_price_list_changed']->metadata['items'][0]['previous']['discount_percentage'])->toBe('0.00')
+            ->and($events['order_item_price_list_changed']->metadata['items'][0]['new']['discount_percentage'])->toBe('10.00')
+            ->and($events['order_item_removed']->metadata['items'][0]['previous']['operation_item_id'])->toBe($added->id)
+            ->and($events['order_item_removed']->metadata['items'][0]['new'])->toBeNull();
+    });
+
+    test('does not record events or leave reservations after a no-op or stock-rejected item mutation', function () {
+        $order = editableOrder($this->store, $this->user, $this->customer);
+        $line = editableOrderLine($order, $this->productA, 2);
+        $originalTotal = $order->fresh()->total;
+
+        $this->actingAs($this->user, 'sanctum')->patchJson("/api/v1/store/orders/{$order->id}/items/{$line->id}", [
+            'quantity' => '2',
+        ])->assertOk();
+        $this->productA->update(['stock' => '2.0000', 'stock_reserved' => '2.0000']);
+        $this->actingAs($this->user, 'sanctum')->patchJson("/api/v1/store/orders/{$order->id}/items/{$line->id}", [
+            'quantity' => '3',
+        ])->assertUnprocessable();
+
+        expect(CommercialOperationEvent::where('operation_id', $order->id)->count())->toBe(0)
+            ->and($line->fresh()->quantity)->toBe('2.0000')
+            ->and($order->fresh()->total)->toBe($originalTotal)
+            ->and($this->productA->fresh()->stock_reserved)->toBe('2.0000');
     });
 });

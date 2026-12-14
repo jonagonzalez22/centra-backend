@@ -151,7 +151,9 @@ class CommercialOperationResource extends JsonResource
      * OperationItem preserves commercial history, including lines reduced to
      * zero. The order response instead represents the products currently
      * owed: inactive lines are omitted and only economically equivalent lines
-     * of the same product and commercial measurement configuration are combined.
+     * of the same product and commercial measurement configuration may be
+     * combined for sales. Order lines retain one-to-one IDs because those IDs
+     * are used by line-level quantity editing.
      *
      * @return array<int, array<string, mixed>>
      */
@@ -173,7 +175,7 @@ class CommercialOperationResource extends JsonResource
 
                 foreach ($productItems as $item) {
                     $configuration = OperationItemCommercialConfiguration::resolve($item);
-                    $groupIndex = collect($groups)->search(
+                    $groupIndex = $this->type === 'order' ? false : collect($groups)->search(
                         fn (array $group): bool => $this->hasSameCommercialTerms(
                             $group['source'],
                             $item,
@@ -187,18 +189,18 @@ class CommercialOperationResource extends JsonResource
                             'source' => $item,
                             'configuration' => $configuration,
                             'quantity' => QuantityMath::normalize($item->quantity),
-                            'subtotal' => (float) $item->subtotal,
-                            'tax_amount' => (float) $item->tax_amount,
-                            'discount_amount' => (float) $item->discount_amount,
+                            'subtotal' => MoneyMath::normalize($item->subtotal),
+                            'tax_amount' => MoneyMath::normalize($item->tax_amount),
+                            'discount_amount' => MoneyMath::normalize($item->discount_amount),
                         ];
 
                         continue;
                     }
 
                     $groups[$groupIndex]['quantity'] = QuantityMath::add($groups[$groupIndex]['quantity'], $item->quantity);
-                    $groups[$groupIndex]['subtotal'] += (float) $item->subtotal;
-                    $groups[$groupIndex]['tax_amount'] += (float) $item->tax_amount;
-                    $groups[$groupIndex]['discount_amount'] += (float) $item->discount_amount;
+                    $groups[$groupIndex]['subtotal'] = MoneyMath::add($groups[$groupIndex]['subtotal'], $item->subtotal);
+                    $groups[$groupIndex]['tax_amount'] = MoneyMath::add($groups[$groupIndex]['tax_amount'], $item->tax_amount);
+                    $groups[$groupIndex]['discount_amount'] = MoneyMath::add($groups[$groupIndex]['discount_amount'], $item->discount_amount);
                 }
 
                 return collect($groups)->map(function (array $group): array {
@@ -213,12 +215,12 @@ class CommercialOperationResource extends JsonResource
                         'product_name' => $source->product_name,
                         'quantity' => $group['quantity'],
                         'price' => (float) $source->price,
-                        'subtotal' => round($group['subtotal'], 2),
+                        'subtotal' => (float) MoneyMath::normalize($group['subtotal']),
                         'price_list_id' => $source->price_list_id,
                         'price_list_name' => $source->price_list_name,
                         'discount_percentage' => (float) $source->discount_percentage,
-                        'tax_amount' => round($group['tax_amount'], 2),
-                        'discount_amount' => round($group['discount_amount'], 2),
+                        'tax_amount' => (float) MoneyMath::normalize($group['tax_amount']),
+                        'discount_amount' => (float) MoneyMath::normalize($group['discount_amount']),
                         'stock_measurement_unit' => $group['configuration']['stock_measurement_unit'],
                         'sale_quantity_step' => $group['configuration']['sale_quantity_step'],
                     ];
@@ -239,24 +241,43 @@ class CommercialOperationResource extends JsonResource
         array $secondConfiguration
     ): bool {
         return $firstConfiguration === $secondConfiguration
+            && $this->hasSamePhysicalSnapshot($first, $second)
             && $first->price_list_id === $second->price_list_id
             && $first->price_list_name === $second->price_list_name
             && MoneyMath::compare($first->discount_percentage, $second->discount_percentage) === 0
-            && $this->amountInCents($first->price) === $this->amountInCents($second->price)
+            && MoneyMath::compare($first->price, $second->price) === 0
+            && $this->hasSameUnitCostSnapshot($first, $second)
             && bccomp(
-                bcmul((string) $this->amountInCents($first->tax_amount), QuantityMath::normalize($second->quantity), 8),
-                bcmul((string) $this->amountInCents($second->tax_amount), QuantityMath::normalize($first->quantity), 8),
+                bcmul(MoneyMath::normalize($first->tax_amount), QuantityMath::normalize($second->quantity), 8),
+                bcmul(MoneyMath::normalize($second->tax_amount), QuantityMath::normalize($first->quantity), 8),
                 8
             ) === 0
             && bccomp(
-                bcmul((string) $this->amountInCents($first->discount_amount), QuantityMath::normalize($second->quantity), 8),
-                bcmul((string) $this->amountInCents($second->discount_amount), QuantityMath::normalize($first->quantity), 8),
+                bcmul(MoneyMath::normalize($first->discount_amount), QuantityMath::normalize($second->quantity), 8),
+                bcmul(MoneyMath::normalize($second->discount_amount), QuantityMath::normalize($first->quantity), 8),
                 8
             ) === 0;
     }
 
-    private function amountInCents(mixed $amount): int
+    private function hasSamePhysicalSnapshot(OperationItem $first, OperationItem $second): bool
     {
-        return (int) round((float) $amount * 100);
+        if ($first->stock_source_product_id !== $second->stock_source_product_id) {
+            return false;
+        }
+
+        if ($first->stock_consumption_quantity === null || $second->stock_consumption_quantity === null) {
+            return $first->stock_consumption_quantity === $second->stock_consumption_quantity;
+        }
+
+        return QuantityMath::compare($first->stock_consumption_quantity, $second->stock_consumption_quantity) === 0;
+    }
+
+    private function hasSameUnitCostSnapshot(OperationItem $first, OperationItem $second): bool
+    {
+        if ($first->unit_cost_snapshot === null || $second->unit_cost_snapshot === null) {
+            return $first->unit_cost_snapshot === $second->unit_cost_snapshot;
+        }
+
+        return MoneyMath::compare($first->unit_cost_snapshot, $second->unit_cost_snapshot) === 0;
     }
 }

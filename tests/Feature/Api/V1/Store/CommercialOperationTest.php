@@ -15,6 +15,7 @@ use App\Models\Store;
 use App\Models\StorePaymentMethod;
 use App\Models\User;
 use App\Services\CashBusinessDateService;
+use App\Support\PermissionFeatureResolver;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Schema;
 use Spatie\Permission\Models\Permission;
@@ -25,6 +26,8 @@ uses(RefreshDatabase::class);
 
 beforeEach(function () {
     app()[PermissionRegistrar::class]->forgetCachedPermissions();
+    Store::clearFeatureCache();
+    PermissionFeatureResolver::clearCache();
 
     Role::create(['name' => 'STORE_ADMIN', 'guard_name' => 'web']);
     Role::create(['name' => 'STORE_USER', 'guard_name' => 'web']);
@@ -143,8 +146,43 @@ describe('GET /api/v1/store/operations', function () {
         $userWithView = User::factory()->create(['store_id' => $storeWithoutPos->id]);
         $userWithView->assignRole('STORE_USER');
         $userWithView->givePermissionTo('pos.view');
+        expect($userWithView->hasPermissionTo('pos.view'))->toBeTrue()
+            ->and($storeWithoutPos->hasFeature('pos'))->toBeFalse();
 
+        $sale = createOperationForStore($storeWithoutPos, ['type' => 'sale']);
         $this->actingAs($userWithView, 'sanctum')
+            ->getJson('/api/v1/store/operations?type=sale')
+            ->assertForbidden()
+            ->assertJsonPath('message', 'La tienda no tiene habilitada esta funcionalidad.');
+
+        $this->getJson('/api/v1/store/operations')->assertForbidden();
+
+        $this->getJson('/api/v1/store/operations/'.$sale->id)->assertForbidden();
+    });
+
+    test('lists only operation types enabled for the store plan', function () {
+        $ordersFeature = \App\Models\Feature::firstOrCreate(['code' => 'orders', 'name' => 'Ordenes']);
+        $ordersOnlyPlan = Plan::factory()->create();
+        $ordersOnlyPlan->features()->attach($ordersFeature->id, ['limit_value' => null]);
+        $ordersOnlyStore = Store::factory()->create(['plan_id' => $ordersOnlyPlan->id]);
+        $user = User::factory()->create(['store_id' => $ordersOnlyStore->id]);
+        $user->assignRole('STORE_USER');
+        $user->givePermissionTo('orders.view');
+        $order = createOperationForStore($ordersOnlyStore, ['type' => 'order']);
+        createOperationForStore($ordersOnlyStore, ['type' => 'sale']);
+
+        $response = $this->actingAs($user, 'sanctum')->getJson('/api/v1/store/operations');
+
+        $response->assertOk();
+        expect(collect($response->json('data.items'))->pluck('id')->all())->toBe([$order->id]);
+    });
+
+    test('STORE_DRIVER cannot access commercial operations', function () {
+        Role::create(['name' => 'STORE_DRIVER', 'guard_name' => 'web']);
+        $driver = User::factory()->create(['store_id' => $this->store->id]);
+        $driver->assignRole('STORE_DRIVER');
+
+        $this->actingAs($driver, 'sanctum')
             ->getJson('/api/v1/store/operations')
             ->assertForbidden();
     });

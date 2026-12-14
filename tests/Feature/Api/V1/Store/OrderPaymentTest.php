@@ -220,6 +220,11 @@ test('requires current user open cash session', function () {
 });
 
 test('does not use a stale or pending cash session for payments', function (array $sessionState) {
+    if ($sessionState['stale_business_date'] ?? false) {
+        unset($sessionState['stale_business_date']);
+        $sessionState['business_date'] = $this->session->business_date->copy()->subDay()->toDateString();
+    }
+
     $this->session->update($sessionState);
     postOrderPayment($this->order->id, [
         'store_payment_method_id' => $this->cashStoreMethod->id,
@@ -227,7 +232,7 @@ test('does not use a stale or pending cash session for payments', function (arra
     ])->assertUnprocessable()->assertJsonValidationErrors('cash_session');
     $this->assertDatabaseCount('operation_payments', 0);
 })->with([
-    'stale open' => [['business_date' => now()->subDay()->toDateString()]],
+    'stale open' => [['stale_business_date' => true]],
     'pending reconciliation' => [[
         'status' => 'pending_reconciliation',
         'declared_amount' => 20000,

@@ -137,7 +137,7 @@ test('persists the pending balance from the definitive discounted total with no 
     ], '11.30'],
 ]);
 
-test('increasing an existing price-list line retains its snapshots after the live list changes', function () {
+test('adding with an updated price list creates a separate current-condition line and preserves the historical line', function () {
     $list = PriceList::factory()->create(['store_id' => $this->store->id, 'name' => 'Mayorista', 'discount_percentage' => '10.00']);
     $order = createPricedOrder($this, [[
         'product_id' => $this->product->id, 'quantity' => '1', 'price_list_id' => $list->id,
@@ -148,12 +148,14 @@ test('increasing an existing price-list line retains its snapshots after the liv
         'product_id' => $this->product->id, 'quantity' => '1', 'price_list_id' => $list->id,
     ], $this->user);
 
-    $line = $order->items()->sole();
-    expect($line->quantity)->toBe('2.0000')
-        ->and($line->price)->toBe('10000.00')
-        ->and($line->price_list_name)->toBe('Mayorista')
-        ->and($line->discount_percentage)->toBe('10.00')
-        ->and($line->discount_amount)->toBe('2000.00');
+    $lines = $order->items()->orderBy('created_at')->get();
+    expect($lines)->toHaveCount(2)
+        ->and($lines[0]->price_list_name)->toBe('Mayorista')
+        ->and($lines[0]->discount_percentage)->toBe('10.00')
+        ->and($lines[0]->discount_amount)->toBe('1000.00')
+        ->and($lines[1]->price_list_name)->toBe('Mayorista nuevo')
+        ->and($lines[1]->discount_percentage)->toBe('15.00')
+        ->and($lines[1]->discount_amount)->toBe('1500.00');
 
     $newProduct = Product::factory()->create(['store_id' => $this->store->id, 'price' => '10000.00', 'stock' => '100.0000']);
     app(OrderItemEditService::class)->addItem($order, [
@@ -161,6 +163,33 @@ test('increasing an existing price-list line retains its snapshots after the liv
     ], $this->user);
 
     expect($order->items()->where('product_id', $newProduct->id)->sole()->discount_percentage)->toBe('15.00');
+});
+
+test('grouped order increase retains historical price and discount for a price-list line', function () {
+    $list = PriceList::factory()->create([
+        'store_id' => $this->store->id,
+        'name' => 'Mayorista',
+        'discount_percentage' => '10.00',
+    ]);
+    $order = createPricedOrder($this, [[
+        'product_id' => $this->product->id,
+        'quantity' => '1',
+        'price_list_id' => $list->id,
+    ]]);
+    $this->product->update(['price' => '12000.00']);
+
+    app(OrderItemEditService::class)->update($order, [[
+        'product_id' => $this->product->id,
+        'quantity' => '2',
+    ]], null, null, null, $this->user);
+
+    $line = $order->items()->sole();
+    expect($line->quantity)->toBe('2.0000')
+        ->and($line->price)->toBe('10000.00')
+        ->and($line->price_list_id)->toBe($list->id)
+        ->and($line->price_list_name)->toBe('Mayorista')
+        ->and($line->discount_percentage)->toBe('10.00')
+        ->and($line->discount_amount)->toBe('2000.00');
 });
 
 test('a deactivated list remains historical but rejects new quantities', function () {
@@ -176,7 +205,7 @@ test('a deactivated list remains historical but rejects new quantities', functio
         ->and($order->items()->sole()->discount_percentage)->toBe('10.00');
 });
 
-test('changing a concrete line price list merges a commercial identity', function () {
+test('changing a line price list merges only when economic and physical snapshots remain identical', function () {
     $list = PriceList::factory()->create(['store_id' => $this->store->id, 'discount_percentage' => '10.00']);
     $order = createPricedOrder($this, [
         ['product_id' => $this->product->id, 'quantity' => '3', 'price_list_id' => $list->id],

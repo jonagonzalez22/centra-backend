@@ -73,6 +73,34 @@ function budgetHistory(Budget $budget, User $user, Product $product): array
     return $versions;
 }
 
+function enableBudgetConversionAccess(object $test): void
+{
+    $orders = Feature::firstOrCreate(['code' => 'orders'], ['name' => 'Pedidos']);
+    $test->store->plan->features()->syncWithoutDetaching([$orders->id => ['limit_value' => null]]);
+    foreach (['budgets.convert', 'orders.create'] as $name) {
+        Permission::firstOrCreate(['name' => $name, 'guard_name' => 'web']);
+    }
+    $test->user->givePermissionTo(['budgets.convert', 'orders.create']);
+    Store::clearFeatureCache();
+    $test->store->unsetRelation('plan');
+}
+
+function issuedCustomerBudgetForConversion(object $test, array $overrides = []): Budget
+{
+    $test->product->update(['stock' => '10.0000']);
+    $customer = Customer::factory()->forStore($test->store)->create();
+    $payload = array_merge([
+        'customer_id' => $customer->id,
+        'valid_until' => now($test->store->timezone)->addDay()->toDateString(),
+        'items' => [['product_id' => $test->product->id, 'quantity' => '1.2500']],
+    ], $overrides);
+    $created = $test->withToken($test->token)->postJson('/api/v1/store/budgets', $payload)->assertCreated();
+    $budget = Budget::findOrFail($created->json('data.id'));
+    $test->withToken($test->token)->postJson("/api/v1/store/budgets/{$budget->id}/issue")->assertOk();
+
+    return $budget->fresh();
+}
+
 beforeEach(function () {
     app()[PermissionRegistrar::class]->forgetCachedPermissions();
     Store::clearFeatureCache();
@@ -92,6 +120,145 @@ beforeEach(function () {
     $this->token = $this->user->createToken('budgets')->plainTextToken;
     $category = Category::factory()->belongsToStore($this->store)->create();
     $this->product = Product::factory()->forStore($this->store)->create(['category_id' => $category->id, 'price' => '100.00', 'stock' => '0.0000', 'sale_quantity_step' => '0.2500']);
+});
+
+test('budget conversion endpoint creates an order and is idempotent over HTTP', function () {
+    enableBudgetConversionAccess($this);
+    $budget = issuedCustomerBudgetForConversion($this);
+    $deliveryDate = now($this->store->timezone)->addDay()->toDateString();
+
+    $first = $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert", [
+        'requested_delivery_date' => $deliveryDate,
+    ])->assertCreated()
+        ->assertJsonPath('data.already_converted', false)
+        ->assertJsonPath('data.operation.type', 'order')
+        ->assertJsonPath('data.operation.status', 'open')
+        ->assertJsonPath('data.operation.requested_delivery_date', $deliveryDate)
+        ->assertJsonPath('data.budget.status', 'converted');
+
+    $orderId = $first->json('data.order_id');
+    expect($first->json('data.order_number'))->toStartWith('P-');
+
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert", [
+        'requested_delivery_date' => $deliveryDate,
+    ])->assertOk()
+        ->assertJsonPath('data.already_converted', true)
+        ->assertJsonPath('data.order_id', $orderId);
+
+    expect(CommercialOperation::count())->toBe(1)
+        ->and($budget->fresh()->converted_operation_id)->toBe($orderId)
+        ->and($budget->events()->where('event_type', 'converted')->count())->toBe(1)
+        ->and($this->product->fresh()->stock_reserved)->toBe('1.2500');
+
+    $this->withToken($this->token)->getJson("/api/v1/store/budgets/{$budget->id}")
+        ->assertOk()
+        ->assertJsonPath('data.converted_order.id', $orderId)
+        ->assertJsonPath('data.converted_order.operation_number', $first->json('data.order_number'))
+        ->assertJsonPath('data.converted_revision.id', $budget->fresh()->converted_revision_id)
+        ->assertJsonPath('data.converted_revision.revision_number', 1);
+});
+
+test('budget conversion endpoint rejects invalid delivery dates and keeps the budget unchanged', function () {
+    enableBudgetConversionAccess($this);
+    $budget = issuedCustomerBudgetForConversion($this);
+
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert", [
+        'requested_delivery_date' => now($this->store->timezone)->subDay()->toDateString(),
+    ])->assertUnprocessable()->assertJsonValidationErrors('requested_delivery_date');
+
+    expect($budget->fresh()->status)->toBe('issued')->and(CommercialOperation::count())->toBe(0);
+});
+
+test('budget conversion endpoint rejects expired budgets, drafts, occasional recipients and insufficient stock', function () {
+    enableBudgetConversionAccess($this);
+    $date = now($this->store->timezone)->addDay()->toDateString();
+    $expired = issuedCustomerBudgetForConversion($this, ['valid_until' => now($this->store->timezone)->toDateString()]);
+    CarbonImmutable::setTestNow(now($this->store->timezone)->addDay());
+    try {
+        $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$expired->id}/convert", ['requested_delivery_date' => now($this->store->timezone)->addDay()->toDateString()])
+            ->assertUnprocessable()->assertJsonValidationErrors('budget');
+    } finally {
+        CarbonImmutable::setTestNow();
+    }
+
+    $draft = issuedCustomerBudgetForConversion($this);
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$draft->id}/revise")->assertOk();
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$draft->id}/convert", ['requested_delivery_date' => $date])
+        ->assertUnprocessable()->assertJsonValidationErrors('revision');
+
+    $occasional = $this->withToken($this->token)->postJson('/api/v1/store/budgets', budgetApiPayload($this->product, [
+        'valid_until' => $date,
+    ]))->assertCreated();
+    $occasionalId = $occasional->json('data.id');
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$occasionalId}/issue")->assertOk();
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$occasionalId}/convert", ['requested_delivery_date' => $date])
+        ->assertUnprocessable()->assertJsonValidationErrors('customer_id');
+
+    $insufficient = issuedCustomerBudgetForConversion($this);
+    $this->product->update(['stock' => '1.0000']);
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$insufficient->id}/convert", ['requested_delivery_date' => $date])
+        ->assertUnprocessable()->assertJsonValidationErrors('items');
+    expect(CommercialOperation::count())->toBe(0)->and($this->product->fresh()->stock_reserved)->toBe('0.0000');
+});
+
+test('budget conversion endpoint enforces features, permissions and tenant scope', function () {
+    $budget = issuedCustomerBudgetForConversion($this);
+    $date = now($this->store->timezone)->addDay()->toDateString();
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert", ['requested_delivery_date' => $date])->assertForbidden();
+
+    enableBudgetConversionAccess($this);
+    $this->user->revokePermissionTo('budgets.convert');
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert", ['requested_delivery_date' => $date])->assertForbidden();
+    $this->user->givePermissionTo('budgets.convert');
+    $this->user->revokePermissionTo('orders.create');
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert", ['requested_delivery_date' => $date])->assertForbidden();
+
+});
+
+test('budget conversion endpoint does not disclose a budget from another store', function () {
+    enableBudgetConversionAccess($this);
+    $otherStore = Store::factory()->create();
+    $otherBudget = Budget::factory()->forStore($otherStore)->create();
+
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$otherBudget->id}/convert", [
+        'requested_delivery_date' => now($this->store->timezone)->addDay()->toDateString(),
+    ])->assertNotFound();
+});
+
+test('budget conversion endpoint requires both enabled commercial features', function () {
+    $budget = issuedCustomerBudgetForConversion($this);
+    $date = now($this->store->timezone)->addDay()->toDateString();
+    Permission::firstOrCreate(['name' => 'budgets.convert', 'guard_name' => 'web']);
+    Permission::firstOrCreate(['name' => 'orders.create', 'guard_name' => 'web']);
+    $this->user->givePermissionTo(['budgets.convert', 'orders.create']);
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert", ['requested_delivery_date' => $date])->assertForbidden();
+
+    enableBudgetConversionAccess($this);
+    $this->store->plan->features()->detach(Feature::where('code', 'budgets')->value('id'));
+    Store::clearFeatureCache();
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert", ['requested_delivery_date' => $date])->assertForbidden();
+});
+
+test('budget conversion ignores injected HTTP money, items and revision values', function () {
+    enableBudgetConversionAccess($this);
+    $budget = issuedCustomerBudgetForConversion($this);
+    $revision = $budget->currentIssuedRevision;
+    $item = $revision->items()->sole();
+    $this->product->update(['price' => '999.99']);
+
+    $response = $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert", [
+        'requested_delivery_date' => now($this->store->timezone)->addDay()->toDateString(),
+        'revision_id' => fake()->uuid(),
+        'items' => [['product_id' => fake()->uuid(), 'quantity' => '99.0000']],
+        'price' => '0.01', 'discount_amount' => '999.99', 'tax_amount' => '999.99',
+    ])->assertCreated();
+
+    $line = CommercialOperation::findOrFail($response->json('data.order_id'))->items()->sole();
+    expect($line->product_id)->toBe($item->product_id)
+        ->and($line->price)->toBe($item->unit_price)
+        ->and($line->subtotal)->toBe($item->subtotal)
+        ->and($line->discount_amount)->toBe($item->discount_amount)
+        ->and($line->tax_amount)->toBe($item->tax_amount);
 });
 
 test('budget endpoints manage the draft revision lifecycle without commercial side effects', function () {

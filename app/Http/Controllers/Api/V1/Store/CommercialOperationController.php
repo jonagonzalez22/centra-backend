@@ -11,6 +11,7 @@ use App\Http\Requests\Api\V1\Store\StoreCommercialOperationRequest;
 use App\Http\Resources\CommercialOperationReceiptResource;
 use App\Http\Resources\CommercialOperationResource;
 use App\Models\CommercialOperation;
+use App\Models\User;
 use App\Services\CancelPendingDeliveryService;
 use App\Services\CommercialOperationService;
 use App\Services\OrderHistoryBuilder;
@@ -105,15 +106,15 @@ class CommercialOperationController extends Controller
         $requestedType = $request->input('type');
         $allowedTypes = [];
 
-        if ($request->user()->can('pos.view')) {
+        if ($request->user()->can('pos.view') && $request->user()->store?->hasFeature('pos')) {
             $allowedTypes[] = 'sale';
         }
-        if ($request->user()->can('orders.view')) {
+        if ($request->user()->can('orders.view') && $request->user()->store?->hasFeature('orders')) {
             $allowedTypes[] = 'order';
         }
 
         if ($requestedType) {
-            $this->authorizeOperationAbility($requestedType, 'view');
+            $this->authorizeOperationAbility($request->user(), $requestedType, 'view');
             $allowedTypes = [$requestedType];
         }
 
@@ -219,7 +220,7 @@ class CommercialOperationController extends Controller
     public function store(StoreCommercialOperationRequest $request, CommercialOperationService $service): JsonResponse
     {
         $data = $request->validated();
-        $this->authorizeOperationAbility($data['type'], 'create');
+        $this->authorizeOperationAbility($request->user(), $data['type'], 'create');
 
         // A deposit is a collection even when it is registered atomically with
         // an order. Creating an order never grants financial authority.
@@ -295,7 +296,7 @@ class CommercialOperationController extends Controller
             ], 404);
         }
 
-        $this->authorizeOperationAbility($operation->type, 'view');
+        $this->authorizeOperationAbility($request->user(), $operation->type, 'view');
 
         return response()->json([
             'status' => 'success',
@@ -545,13 +546,15 @@ class CommercialOperationController extends Controller
         }
     }
 
-    private function authorizeOperationAbility(string $type, string $action): void
+    private function authorizeOperationAbility(User $user, string $type, string $action): void
     {
-        $permission = match ($type) {
-            'sale' => "pos.{$action}",
-            'order' => "orders.{$action}",
+        [$feature, $permission] = match ($type) {
+            'sale' => ['pos', "pos.{$action}"],
+            'order' => ['orders', "orders.{$action}"],
             default => abort(404, 'Tipo de operación no encontrado.'),
         };
+
+        abort_unless($user->store?->hasFeature($feature), 403, 'La tienda no tiene habilitada esta funcionalidad.');
 
         Gate::authorize($permission);
     }

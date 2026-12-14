@@ -10,6 +10,7 @@ use App\Models\PriceList;
 use App\Models\Product;
 use App\Models\Store;
 use App\Models\User;
+use App\Services\BudgetConversionService;
 use App\Services\BudgetService;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -45,6 +46,118 @@ it('creates a draft with backend price snapshots without stock or operation effe
     $budget = app(BudgetService::class)->create(['occasional_customer_name' => 'Mostrador', 'items' => [['product_id' => $product->id, 'quantity' => '1.2500', 'price_list_id' => $list->id]]], $user);
     $item = $budget->currentRevision->items()->sole();
     expect($item->unit_price)->toBe('100.00')->and($item->subtotal)->toBe('125.00')->and($item->discount_amount)->toBe('15.63')->and($item->line_total)->toBe('109.37')->and(CommercialOperation::count())->toBe(0)->and(InventoryMovement::count())->toBe(0)->and($product->fresh()->stock_reserved)->toBe('0.0000');
+});
+
+it('converts an issued customer budget using immutable line snapshots and reserves current stock', function () {
+    ['store' => $store, 'user' => $user, 'product' => $product] = budgetServiceContext();
+    $product->update(['stock' => '10.0000', 'price' => '100.00']);
+    $customer = Customer::factory()->forStore($store)->create();
+    $list = PriceList::factory()->create(['store_id' => $store->id, 'discount_percentage' => '12.50']);
+    $budgets = app(BudgetService::class);
+    $budget = $budgets->create([
+        'customer_id' => $customer->id,
+        'valid_until' => now($store->timezone)->addDay()->toDateString(),
+        'items' => [['product_id' => $product->id, 'quantity' => '1.2500', 'price_list_id' => $list->id]],
+    ], $user);
+    $budget = $budgets->issue($budget, $user);
+    $item = $budget->currentIssuedRevision->items()->sole();
+    $product->update(['price' => '250.00']);
+    $list->update(['discount_percentage' => '50.00', 'is_active' => false]);
+
+    $result = app(BudgetConversionService::class)->convert($budget->id, now($store->timezone)->addDay()->toDateString(), $user);
+    $operation = $result['operation']->fresh(['items']);
+    $line = $operation->items->sole();
+
+    expect($result['already_converted'])->toBeFalse()
+        ->and($operation->type)->toBe('order')
+        ->and($operation->status)->toBe('open')
+        ->and($operation->total)->toBe($item->line_total)
+        ->and($line->price)->toBe('100.00')
+        ->and($line->discount_percentage)->toBe('12.50')
+        ->and($line->discount_amount)->toBe($item->discount_amount)
+        ->and($line->tax_amount)->toBe($item->tax_amount)
+        ->and($product->fresh()->stock_reserved)->toBe('1.2500')
+        ->and($budget->fresh()->status)->toBe(Budget::STATUS_CONVERTED)
+        ->and($budget->fresh()->converted_revision_id)->toBe($budget->currentIssuedRevision->id)
+        ->and($budget->events()->where('event_type', 'converted')->count())->toBe(1);
+
+    $retry = app(BudgetConversionService::class)->convert($budget->id, now($store->timezone)->addDay()->toDateString(), $user);
+    expect($retry['already_converted'])->toBeTrue()
+        ->and($retry['operation']->id)->toBe($operation->id)
+        ->and(CommercialOperation::count())->toBe(1);
+});
+
+it('rolls back budget conversion when aggregate stock is insufficient', function () {
+    ['store' => $store, 'user' => $user, 'product' => $product] = budgetServiceContext();
+    $product->update(['stock' => '1.0000']);
+    $customer = Customer::factory()->forStore($store)->create();
+    $budgets = app(BudgetService::class);
+    $budget = $budgets->create([
+        'customer_id' => $customer->id,
+        'valid_until' => now($store->timezone)->addDay()->toDateString(),
+        'items' => [['product_id' => $product->id, 'quantity' => '1.2500']],
+    ], $user);
+    $budget = $budgets->issue($budget, $user);
+
+    expect(fn () => app(BudgetConversionService::class)->convert($budget->id, now($store->timezone)->addDay()->toDateString(), $user))
+        ->toThrow(ValidationException::class);
+
+    expect($budget->fresh()->status)->toBe(Budget::STATUS_ISSUED)
+        ->and($budget->fresh()->converted_operation_id)->toBeNull()
+        ->and(CommercialOperation::count())->toBe(0)
+        ->and($product->fresh()->stock_reserved)->toBe('0.0000');
+});
+
+it('preserves repeated budget lines with different historical prices and aggregates their stock reservation', function () {
+    ['store' => $store, 'user' => $user, 'product' => $product] = budgetServiceContext();
+    $product->update(['stock' => '2.5000']);
+    $customer = Customer::factory()->forStore($store)->create();
+    $list = PriceList::factory()->create(['store_id' => $store->id, 'discount_percentage' => '0.00']);
+    $service = app(BudgetService::class);
+    $budget = $service->create([
+        'customer_id' => $customer->id,
+        'valid_until' => now($store->timezone)->addDay()->toDateString(),
+        'items' => [
+            ['product_id' => $product->id, 'quantity' => '1.2500'],
+            ['product_id' => $product->id, 'quantity' => '1.2500', 'price_list_id' => $list->id],
+        ],
+    ], $user);
+    $revision = $budget->currentRevision;
+    $historical = $revision->items()->where('price_list_id', $list->id)->sole();
+    $historical->update(['unit_price' => '120.00', 'subtotal' => '150.00', 'discount_amount' => '0.00', 'tax_amount' => '0.00', 'line_total' => '150.00']);
+    $revision->update(['subtotal' => '275.00', 'tax' => '0.00', 'discount' => '0.00', 'total' => '275.00']);
+    $budget = $service->issue($budget, $user);
+
+    $operation = app(BudgetConversionService::class)->convert($budget->id, now($store->timezone)->addDay()->toDateString(), $user)['operation'];
+    $lines = $operation->items()->orderBy('price')->get();
+
+    expect($lines)->toHaveCount(2)
+        ->and($lines->pluck('price')->all())->toBe(['100.00', '120.00'])
+        ->and($operation->total)->toBe('275.00')
+        ->and($product->fresh()->stock_reserved)->toBe('2.5000');
+});
+
+it('rolls back operation, reservation, budget state and event when an enclosing conversion transaction fails', function () {
+    ['store' => $store, 'user' => $user, 'product' => $product] = budgetServiceContext();
+    $product->update(['stock' => '2.0000']);
+    $customer = Customer::factory()->forStore($store)->create();
+    $service = app(BudgetService::class);
+    $budget = $service->issue($service->create([
+        'customer_id' => $customer->id,
+        'valid_until' => now($store->timezone)->addDay()->toDateString(),
+        'items' => [['product_id' => $product->id, 'quantity' => '1.0000']],
+    ], $user), $user);
+
+    expect(fn () => DB::transaction(function () use ($budget, $store, $user): void {
+        app(BudgetConversionService::class)->convert($budget->id, now($store->timezone)->addDay()->toDateString(), $user);
+        throw new RuntimeException('Simulated failure after conversion work.');
+    }))->toThrow(RuntimeException::class);
+
+    expect(CommercialOperation::count())->toBe(0)
+        ->and($budget->fresh()->status)->toBe(Budget::STATUS_ISSUED)
+        ->and($budget->fresh()->converted_operation_id)->toBeNull()
+        ->and($budget->events()->where('event_type', 'converted')->count())->toBe(0)
+        ->and($product->fresh()->stock_reserved)->toBe('0.0000');
 });
 
 it('keeps historical unit price when a draft quantity changes and resolves new items at current price', function () {

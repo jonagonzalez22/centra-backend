@@ -129,10 +129,24 @@ class CommercialOperationService
 
     public function create(array $data, string $storeId, string $userId): CommercialOperation
     {
-        return DB::transaction(function () use ($data, $storeId, $userId) {
+        return $this->createOperation($data, $storeId, $userId);
+    }
+
+    /**
+     * Internal-only entry point for immutable domain snapshots. HTTP requests
+     * can only reach create(), which continues to resolve catalogue money.
+     */
+    public function createFromTrustedSnapshot(array $data, string $storeId, string $userId, TrustedCommercialSnapshot $snapshot): CommercialOperation
+    {
+        return $this->createOperation($data, $storeId, $userId, $snapshot);
+    }
+
+    private function createOperation(array $data, string $storeId, string $userId, ?TrustedCommercialSnapshot $snapshot = null): CommercialOperation
+    {
+        return DB::transaction(function () use ($data, $storeId, $userId, $snapshot) {
             $type = $data['type'];
             $isSale = $type === 'sale';
-            $items = $data['items'];
+            $items = $snapshot?->items ?? $data['items'];
             $payments = $data['payments'] ?? [];
             $user = User::where('id', $userId)->where('store_id', $storeId)->firstOrFail();
 
@@ -154,10 +168,12 @@ class CommercialOperationService
                 $customerDisplayName = $customer->display_name;
             }
 
-            $items = $this->consolidateCommercialItems($items);
-            usort($items, fn (array $a, array $b) => [$a['product_id'], $a['price_list_id'] ?? ''] <=> [$b['product_id'], $b['price_list_id'] ?? '']);
+            if (! $snapshot) {
+                $items = $this->consolidateCommercialItems($items);
+                usort($items, fn (array $a, array $b) => [$a['product_id'], $a['price_list_id'] ?? ''] <=> [$b['product_id'], $b['price_list_id'] ?? '']);
+            }
 
-            $priceLists = $this->lockAndValidatePriceLists($items, $storeId);
+            $priceLists = $this->lockAndValidatePriceLists($items, $storeId, $snapshot !== null);
 
             $stockContext = $this->lockAndValidateProducts($items, $storeId);
             $products = $stockContext['products'];
@@ -171,15 +187,22 @@ class CommercialOperationService
                 $quantity = QuantityMath::normalize($item['quantity']);
                 $product = $products[$index];
                 $priceList = ($item['price_list_id'] ?? null) === null ? null : $priceLists->get($item['price_list_id']);
-                $itemSubtotal = MoneyMath::multiplyQuantityByPrice($quantity, $product->price);
-                $itemTax = MoneyMath::normalize((string) ($item['tax_amount'] ?? 0));
-                $itemDiscount = MoneyMath::percentage($itemSubtotal, $priceList?->discount_percentage ?? '0');
-                $itemTotal = MoneyMath::subtract(MoneyMath::add($itemSubtotal, $itemTax), $itemDiscount);
+                $itemSubtotal = $snapshot ? $item['subtotal'] : MoneyMath::multiplyQuantityByPrice($quantity, $product->price);
+                $itemTax = $snapshot ? $item['tax_amount'] : MoneyMath::normalize((string) ($item['tax_amount'] ?? 0));
+                $itemDiscount = $snapshot ? $item['discount_amount'] : MoneyMath::percentage($itemSubtotal, $priceList?->discount_percentage ?? '0');
+                $itemTotal = $snapshot ? $item['line_total'] : MoneyMath::subtract(MoneyMath::add($itemSubtotal, $itemTax), $itemDiscount);
 
                 $subtotal = MoneyMath::add($subtotal, $itemSubtotal);
                 $tax = MoneyMath::add($tax, $itemTax);
                 $discount = MoneyMath::add($discount, $itemDiscount);
                 $total = MoneyMath::add($total, $itemTotal);
+            }
+
+            if ($snapshot && (
+                MoneyMath::compare($subtotal, $snapshot->subtotal) !== 0 || MoneyMath::compare($tax, $snapshot->tax) !== 0
+                || MoneyMath::compare($discount, $snapshot->discount) !== 0 || MoneyMath::compare($total, $snapshot->total) !== 0
+            )) {
+                throw new \LogicException('El snapshot comercial confiable es inconsistente.');
             }
 
             $totalPaid = $this->calculateTotalPaid($payments);
@@ -229,27 +252,27 @@ class CommercialOperationService
             foreach ($items as $index => $item) {
                 $product = $products[$index];
                 $priceList = ($item['price_list_id'] ?? null) === null ? null : $priceLists->get($item['price_list_id']);
-                $itemSubtotal = MoneyMath::multiplyQuantityByPrice(QuantityMath::normalize($item['quantity']), $product->price);
+                $itemSubtotal = $snapshot ? $item['subtotal'] : MoneyMath::multiplyQuantityByPrice(QuantityMath::normalize($item['quantity']), $product->price);
 
                 OperationItem::create([
                     'operation_id' => $operation->id,
                     'product_id' => $item['product_id'],
-                    'product_name' => $product->name,
+                    'product_name' => $snapshot ? $item['product_name'] : $product->name,
                     'price_list_id' => $priceList?->id,
-                    'price_list_name' => $priceList?->name,
-                    'discount_percentage' => $priceList?->discount_percentage ?? '0.00',
+                    'price_list_name' => $snapshot ? $item['price_list_name'] : $priceList?->name,
+                    'discount_percentage' => $snapshot ? $item['discount_percentage'] : ($priceList?->discount_percentage ?? '0.00'),
                     ...$this->stockConsumptionResolver->operationItemSnapshot($product),
-                    'measurement_unit_code' => $product->stockMeasurementUnit->code,
-                    'measurement_unit_symbol' => $product->stockMeasurementUnit->symbol,
-                    'sale_quantity_step' => QuantityMath::normalize($product->sale_quantity_step),
+                    'measurement_unit_code' => $snapshot ? $item['measurement_unit_code'] : $product->stockMeasurementUnit->code,
+                    'measurement_unit_symbol' => $snapshot ? $item['measurement_unit_symbol'] : $product->stockMeasurementUnit->symbol,
+                    'sale_quantity_step' => $snapshot ? $item['sale_quantity_step'] : QuantityMath::normalize($product->sale_quantity_step),
                     'quantity' => $item['quantity'],
-                    'price' => $product->price,
+                    'price' => $snapshot ? $item['price'] : $product->price,
                     // A sale is realized at POS confirmation. This is the
                     // commercial SKU cost, never its physical stock source.
                     'unit_cost_snapshot' => $isSale ? $product->cost : null,
                     'subtotal' => $itemSubtotal,
-                    'tax_amount' => MoneyMath::normalize((string) ($item['tax_amount'] ?? 0)),
-                    'discount_amount' => MoneyMath::percentage($itemSubtotal, $priceList?->discount_percentage ?? '0'),
+                    'tax_amount' => $snapshot ? $item['tax_amount'] : MoneyMath::normalize((string) ($item['tax_amount'] ?? 0)),
+                    'discount_amount' => $snapshot ? $item['discount_amount'] : MoneyMath::percentage($itemSubtotal, $priceList?->discount_percentage ?? '0'),
                 ]);
             }
 
@@ -405,7 +428,7 @@ class CommercialOperationService
     }
 
     /** @return \Illuminate\Support\Collection<string, PriceList> */
-    private function lockAndValidatePriceLists(array $items, string $storeId): \Illuminate\Support\Collection
+    private function lockAndValidatePriceLists(array $items, string $storeId, bool $allowInactive = false): \Illuminate\Support\Collection
     {
         $ids = collect($items)->pluck('price_list_id')->filter()->unique()->sort()->values();
         if ($ids->isEmpty()) {
@@ -416,7 +439,7 @@ class CommercialOperationService
         if ($lists->count() !== $ids->count()) {
             throw ValidationException::withMessages(['items' => ['Una o más listas de precios no existen o no pertenecen a tu tienda.']]);
         }
-        if ($lists->contains(fn (PriceList $list): bool => ! $list->is_active)) {
+        if (! $allowInactive && $lists->contains(fn (PriceList $list): bool => ! $list->is_active)) {
             throw ValidationException::withMessages(['items' => ['Una lista de precios inactiva no puede aplicarse a nuevos productos.']]);
         }
 

@@ -1,5 +1,10 @@
 # AGENTS.md
 
+## Skills institucionales
+
+- Consultá `../.agents/skills/centra-clean-architecture/SKILL.md` al cambiar lógica, servicios, contratos o responsabilidades.
+- La skill `centra-frontend-ux` sólo corresponde si la tarea también modifica o revisa la interfaz frontend.
+
 ## Project
 
 Laravel 12 backend for **Centra** — a multi-tenant SaaS platform. PHP 8.2+, MySQL 8.0, Redis, Docker.

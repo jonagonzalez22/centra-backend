@@ -96,6 +96,10 @@ class OrderHistoryBuilder
             'payment_registered' => 'Pago registrado',
             'payment_reversed' => 'Pago anulado',
             'order_edited' => 'Pedido editado',
+            'order_item_added' => 'Producto agregado',
+            'order_item_quantity_changed' => 'Cantidad de producto modificada',
+            'order_item_removed' => 'Producto eliminado',
+            'order_item_price_list_changed' => 'Lista de precios modificada',
         ];
 
         return [
@@ -103,7 +107,7 @@ class OrderHistoryBuilder
             'type' => $event->event_type,
             'occurred_at' => $this->formatDateTime($event->created_at),
             'title' => $titles[$event->event_type] ?? $event->event_type,
-            'description' => $event->observation ?: $event->reason_note,
+            'description' => $this->commercialEventDescription($event) ?? $event->observation ?: $event->reason_note,
             'status' => 'confirmed',
             'user' => $this->userData($event->user),
             'route' => null,
@@ -116,7 +120,12 @@ class OrderHistoryBuilder
                 'reason_code' => $event->reason_code,
                 'reason_note' => $event->reason_note,
                 'observation' => $event->observation,
-                'items' => $event->metadata['items'] ?? null,
+                'items' => in_array($event->event_type, ['order_item_added', 'order_item_quantity_changed', 'order_item_removed', 'order_item_price_list_changed'], true)
+                    ? null
+                    : ($event->metadata['items'] ?? null),
+                'item_changes' => in_array($event->event_type, ['order_item_added', 'order_item_quantity_changed', 'order_item_removed', 'order_item_price_list_changed'], true)
+                    ? ($event->metadata['items'] ?? null)
+                    : null,
                 'totals' => $event->metadata['totals'] ?? null,
                 'payment' => in_array($event->event_type, ['payment_registered', 'payment_reversed'], true)
                     ? $event->metadata
@@ -124,6 +133,44 @@ class OrderHistoryBuilder
             ],
             'sort_order' => 10,
         ];
+    }
+
+    private function commercialEventDescription($event): ?string
+    {
+        $change = $event->metadata['items'][0] ?? null;
+        if (! is_array($change)) {
+            return null;
+        }
+
+        $previous = $change['previous'] ?? null;
+        $new = $change['new'] ?? null;
+        $line = is_array($new) ? $new : (is_array($previous) ? $previous : null);
+        if (! $line) {
+            return null;
+        }
+
+        $name = $line['product_name'] ?? 'Producto';
+        $quantity = fn (?array $snapshot): string => trim($this->formatQuantity($snapshot['quantity'] ?? '0').' '.($snapshot['measurement_unit_symbol'] ?? ''));
+        $isSingular = static fn (?array $snapshot): bool => is_array($snapshot)
+            && isset($snapshot['quantity'])
+            && QuantityMath::compare($snapshot['quantity'], '1') === 0;
+
+        return match ($event->event_type) {
+            'order_item_added' => ($isSingular($new) ? 'Se agregó ' : 'Se agregaron ').$quantity($new)." de {$name}.",
+            'order_item_removed' => ($isSingular($previous) ? 'Se eliminó ' : 'Se eliminaron ').$quantity($previous)." de {$name}.",
+            'order_item_quantity_changed' => "La cantidad de {$name} cambió de {$quantity($previous)} a {$quantity($new)}.",
+            'order_item_price_list_changed' => "La lista de precios de {$name} cambió de ".($previous['price_list_name'] ?? 'Común').' a '.($new['price_list_name'] ?? 'Común').'.',
+            default => null,
+        };
+    }
+
+    private function formatQuantity(string $quantity): string
+    {
+        $normalized = QuantityMath::normalize($quantity);
+        [$integer, $fraction] = explode('.', $normalized, 2);
+        $fraction = rtrim($fraction, '0');
+
+        return $fraction === '' ? $integer : $integer.','.$fraction;
     }
 
     private function assignmentEntry(RouteStop $stop): array

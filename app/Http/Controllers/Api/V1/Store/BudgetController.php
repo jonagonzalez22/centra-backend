@@ -3,13 +3,16 @@
 namespace App\Http\Controllers\Api\V1\Store;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Api\V1\Store\ConvertBudgetRequest;
 use App\Http\Requests\Api\V1\Store\PreviewBudgetRequest;
 use App\Http\Requests\Api\V1\Store\StoreBudgetRequest;
 use App\Http\Requests\Api\V1\Store\UpdateBudgetRequest;
 use App\Http\Resources\BudgetResource;
 use App\Http\Resources\BudgetRevisionResource;
 use App\Http\Resources\BudgetRevisionSummaryResource;
+use App\Http\Resources\CommercialOperationResource;
 use App\Models\Budget;
+use App\Services\BudgetConversionService;
 use App\Services\BudgetService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -19,8 +22,8 @@ class BudgetController extends Controller
     public function preview(PreviewBudgetRequest $r, BudgetService $s): JsonResponse
     {
         $budget = $r->filled('budget_id')
-            ? Budget::forStore($r->user()->store_id)->findOrFail($r->string('budget_id')->toString())
-            : null;
+          ? Budget::forStore($r->user()->store_id)->findOrFail($r->string('budget_id')->toString())
+          : null;
 
         return response()->json([
             'status' => 'success',
@@ -32,7 +35,12 @@ class BudgetController extends Controller
 
     private function loaded(Budget $budget): Budget
     {
-        return $budget->load(['currentRevision.items', 'revisions' => fn ($q) => $q->where('status', 'draft')->with('items')]);
+        return $budget->load([
+            'currentRevision.items',
+            'convertedOperation:id,store_id,operation_number,type',
+            'convertedRevision:id,store_id,revision_number',
+            'revisions' => fn ($q) => $q->where('status', 'draft')->with('items'),
+        ]);
     }
 
     public function index(Request $r): JsonResponse
@@ -140,6 +148,27 @@ class BudgetController extends Controller
         $b = $this->find($r, $budget);
 
         return $this->ok($s->associateCustomer($b, $r->string('customer_id')->toString(), $r->user()), $r, 'Cliente asociado exitosamente.');
+    }
+
+    public function convert(ConvertBudgetRequest $r, BudgetConversionService $s, string $budget): JsonResponse
+    {
+        $result = $s->convert($budget, $r->validated('requested_delivery_date'), $r->user());
+        $convertedBudget = $this->loaded($result['budget']);
+        $operation = $result['operation']->load(['customer.addresses.locality', 'user', 'items.product', 'payments.storePaymentMethod.paymentMethod'])
+            ->loadSum('activePayments', 'amount');
+
+        return response()->json([
+            'status' => 'success',
+            'message' => $result['already_converted'] ? 'El presupuesto ya había sido convertido.' : 'Presupuesto convertido en pedido exitosamente.',
+            'data' => [
+                'budget' => BudgetResource::make($convertedBudget),
+                'operation' => CommercialOperationResource::make($operation),
+                'order_number' => $operation->operation_number,
+                'order_id' => $operation->id,
+                'already_converted' => $result['already_converted'],
+            ],
+            'errors' => null,
+        ], $result['already_converted'] ? 200 : 201);
     }
 
     private function find(Request $r, string $id): Budget
