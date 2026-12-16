@@ -6,6 +6,7 @@ use App\Models\Store;
 use App\Models\User;
 use App\Support\PermissionFeatureResolver;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Hash;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
@@ -493,6 +494,93 @@ test('update does partial update correctly', function () {
     $response->assertStatus(200)
         ->assertJsonPath('data.name', 'Changed Name')
         ->assertJsonPath('data.email', 'original@centra.com'); // unchanged
+});
+
+test('super admin updates a password and the new credential authenticates', function () {
+    /** @var \Tests\TestCase $this */
+    $admin = User::factory()->create();
+    $admin->assignRole('SUPER_ADMIN');
+    $token = $admin->createToken('test-token')->plainTextToken;
+    $user = User::factory()->create(['password' => Hash::make('previous-password')]);
+
+    $response = $this->withHeader('Authorization', "Bearer {$token}")
+        ->putJson("/api/v1/admin/users/{$user->id}", [
+            'password' => 'updated-password',
+            'password_confirmation' => 'updated-password',
+        ]);
+
+    $response->assertOk()
+        ->assertJsonMissingPath('data.password');
+
+    $user->refresh();
+    expect(Hash::check('updated-password', $user->password))->toBeTrue()
+        ->and(Hash::check('previous-password', $user->password))->toBeFalse();
+
+    $this->postJson('/api/v1/login', ['email' => $user->email, 'password' => 'previous-password'])
+        ->assertUnauthorized();
+    $this->postJson('/api/v1/login', ['email' => $user->email, 'password' => 'updated-password'])
+        ->assertOk()
+        ->assertJsonMissingPath('data.user.password');
+});
+
+test('admin password validation prevents partial updates and omission preserves its hash', function () {
+    /** @var \Tests\TestCase $this */
+    $admin = User::factory()->create();
+    $admin->assignRole('SUPER_ADMIN');
+    $token = $admin->createToken('test-token')->plainTextToken;
+    $user = User::factory()->create(['name' => 'Nombre original', 'password' => Hash::make('previous-password')]);
+    $originalHash = $user->password;
+
+    $this->withHeader('Authorization', "Bearer {$token}")
+        ->putJson("/api/v1/admin/users/{$user->id}", ['name' => 'No debe guardarse', 'password' => 'secret6', 'password_confirmation' => 'other67'])
+        ->assertUnprocessable()
+        ->assertJsonPath('errors.password.0', 'Las contraseñas no coinciden.');
+
+    $user->refresh();
+    expect($user->name)->toBe('Nombre original')->and($user->password)->toBe($originalHash);
+
+    $this->withHeader('Authorization', "Bearer {$token}")
+        ->putJson("/api/v1/admin/users/{$user->id}", ['name' => 'Nombre actualizado'])
+        ->assertOk();
+
+    expect($user->fresh()->password)->toBe($originalHash);
+});
+
+test('store admin updates a store user password and cannot partially update it on validation failure', function () {
+    /** @var \Tests\TestCase $this */
+    [$store, $token] = storeUserManagementContext();
+    $user = User::factory()->create([
+        'store_id' => $store->id,
+        'name' => 'Nombre original',
+        'password' => Hash::make('previous-password'),
+    ]);
+    $user->assignRole('STORE_USER');
+    $originalHash = $user->password;
+
+    $this->withHeader('Authorization', "Bearer {$token}")
+        ->putJson("/api/v1/store/users/{$user->id}", ['name' => 'No debe guardarse', 'password' => 'short', 'password_confirmation' => 'short'])
+        ->assertUnprocessable();
+
+    $user->refresh();
+    expect($user->name)->toBe('Nombre original')->and($user->password)->toBe($originalHash);
+
+    $response = $this->withHeader('Authorization', "Bearer {$token}")
+        ->putJson("/api/v1/store/users/{$user->id}", [
+            'name' => 'Nombre actualizado',
+            'password' => 'updated-password',
+            'password_confirmation' => 'updated-password',
+        ]);
+
+    $response->assertOk()->assertJsonMissingPath('data.password');
+    $user->refresh();
+    expect($user->name)->toBe('Nombre actualizado')
+        ->and(Hash::check('updated-password', $user->password))->toBeTrue()
+        ->and(Hash::check('previous-password', $user->password))->toBeFalse();
+
+    $this->postJson('/api/v1/login', ['email' => $user->email, 'password' => 'previous-password'])
+        ->assertUnauthorized();
+    $this->postJson('/api/v1/login', ['email' => $user->email, 'password' => 'updated-password'])
+        ->assertOk();
 });
 
 test('super admin can deactivate a user', function () {
