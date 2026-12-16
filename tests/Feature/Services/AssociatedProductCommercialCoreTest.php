@@ -136,13 +136,79 @@ test('rejects a sale when children sharing one source exceed it only in aggregat
     $firstChild = associatedCoreChild($this, $source, '5.0000');
     $secondChild = associatedCoreChild($this, $source, '2.0000');
 
-    expect(fn () => createAssociatedCoreOperation($this, 'sale', [
-        ['product_id' => $firstChild->id, 'quantity' => '2.0000', 'price' => '10.00'],
-        ['product_id' => $secondChild->id, 'quantity' => '6.0000', 'price' => '10.00'],
-    ]))->toThrow(ValidationException::class);
+    $exception = null;
+    try {
+        createAssociatedCoreOperation($this, 'sale', [
+            ['product_id' => $firstChild->id, 'quantity' => '2.0000', 'price' => '10.00'],
+            ['product_id' => $secondChild->id, 'quantity' => '6.0000', 'price' => '10.00'],
+        ]);
+    } catch (ValidationException $exception) {
+    }
+
+    expect($exception)->toBeInstanceOf(ValidationException::class)
+        ->and($exception->errors())->toBe([
+            'items' => ['Stock insuficiente para los productos que consumen '.$source->name.'.'],
+            'stock_sources' => [$source->name],
+        ]);
 
     expect($source->fresh()->stock)->toBe('20.0000')
         ->and($source->fresh()->stock_reserved)->toBe('0.0000');
+});
+
+test('reports every distinct insufficient physical source without changing stock', function () {
+    $firstSource = associatedCoreProduct($this, ['name' => 'Lavandina Ala', 'stock' => '1.0000']);
+    $secondSource = associatedCoreProduct($this, ['name' => 'Detergente', 'stock' => '1.0000']);
+    $firstChild = associatedCoreChild($this, $firstSource, '2.0000');
+    $secondChild = associatedCoreChild($this, $secondSource, '3.0000');
+
+    $exception = null;
+    try {
+        createAssociatedCoreOperation($this, 'sale', [
+            ['product_id' => $firstChild->id, 'quantity' => '1.0000', 'price' => '10.00'],
+            ['product_id' => $secondChild->id, 'quantity' => '1.0000', 'price' => '10.00'],
+        ]);
+    } catch (ValidationException $exception) {
+    }
+
+    expect($exception)->toBeInstanceOf(ValidationException::class)
+        ->and($exception->errors())->toBe([
+            'items' => ['Stock insuficiente para los productos que consumen Lavandina Ala y Detergente.'],
+            'stock_sources' => ['Lavandina Ala', 'Detergente'],
+        ]);
+
+    expect($firstSource->fresh()->stock)->toBe('1.0000')
+        ->and($secondSource->fresh()->stock)->toBe('1.0000')
+        ->and($firstSource->fresh()->stock_reserved)->toBe('0.0000')
+        ->and($secondSource->fresh()->stock_reserved)->toBe('0.0000')
+        ->and(CommercialOperation::count())->toBe(0);
+});
+
+test('reports three distinct insufficient physical sources in the structured error', function () {
+    $firstSource = associatedCoreProduct($this, ['name' => 'Lavandina Ala', 'stock' => '1.0000']);
+    $secondSource = associatedCoreProduct($this, ['name' => 'Esponja cocina', 'stock' => '1.0000']);
+    $thirdSource = associatedCoreProduct($this, ['name' => 'Esponja Lisa Mortimer', 'stock' => '1.0000']);
+    $children = [
+        associatedCoreChild($this, $firstSource, '2.0000'),
+        associatedCoreChild($this, $secondSource, '2.0000'),
+        associatedCoreChild($this, $thirdSource, '2.0000'),
+    ];
+
+    $exception = null;
+    try {
+        createAssociatedCoreOperation($this, 'sale', array_map(
+            fn (Product $child) => ['product_id' => $child->id, 'quantity' => '1.0000', 'price' => '10.00'],
+            $children,
+        ));
+    } catch (ValidationException $exception) {
+    }
+
+    expect($exception)->toBeInstanceOf(ValidationException::class)
+        ->and($exception->errors()['stock_sources'])->toBe([
+            'Lavandina Ala',
+            'Esponja cocina',
+            'Esponja Lisa Mortimer',
+        ])
+        ->and(CommercialOperation::count())->toBe(0);
 });
 
 test('an order reserves the source once for multiple associated children', function () {

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1\Store;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\Store\ConvertBudgetRequest;
+use App\Http\Requests\Api\V1\Store\ConvertBudgetToSaleRequest;
 use App\Http\Requests\Api\V1\Store\PreviewBudgetRequest;
 use App\Http\Requests\Api\V1\Store\StoreBudgetRequest;
 use App\Http\Requests\Api\V1\Store\UpdateBudgetRequest;
@@ -165,6 +166,27 @@ class BudgetController extends Controller
                 'operation' => CommercialOperationResource::make($operation),
                 'order_number' => $operation->operation_number,
                 'order_id' => $operation->id,
+                'already_converted' => $result['already_converted'],
+            ],
+            'errors' => null,
+        ], $result['already_converted'] ? 200 : 201);
+    }
+
+    public function convertToSale(ConvertBudgetToSaleRequest $r, BudgetConversionService $s, string $budget): JsonResponse
+    {
+        $result = $s->convertToSale($budget, $r->validated('payments'), $r->user());
+        $convertedBudget = $this->loaded($result['budget']);
+        $operation = $result['operation']->load(['customer.addresses.locality', 'user', 'items.product', 'payments.storePaymentMethod.paymentMethod'])
+            ->loadSum('activePayments', 'amount');
+
+        return response()->json([
+            'status' => 'success',
+            'message' => $result['already_converted'] ? 'El presupuesto ya había sido convertido en venta.' : 'Presupuesto convertido en venta exitosamente.',
+            'data' => [
+                'budget' => BudgetResource::make($convertedBudget),
+                'operation' => CommercialOperationResource::make($operation),
+                'sale_number' => $operation->operation_number,
+                'sale_id' => $operation->id,
                 'already_converted' => $result['already_converted'],
             ],
             'errors' => null,

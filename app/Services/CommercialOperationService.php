@@ -534,15 +534,23 @@ class CommercialOperationService
             );
         }
 
+        $insufficientStockSourceNames = [];
         foreach ($physicalTotals as $stockProductId => $requiredQuantity) {
             $stockProduct = $lockedProducts->get($stockProductId);
             $available = QuantityMath::subtract($stockProduct->stock, $stockProduct->stock_reserved);
 
             if (QuantityMath::compare($requiredQuantity, $available) > 0) {
-                throw ValidationException::withMessages([
-                    'items' => ['Stock insuficiente para los productos que consumen '.$stockProduct->name.'.'],
-                ]);
+                $insufficientStockSourceNames[$stockProduct->name] = true;
             }
+        }
+
+        if ($insufficientStockSourceNames !== []) {
+            $stockSourceNames = array_keys($insufficientStockSourceNames);
+
+            throw ValidationException::withMessages([
+                'items' => ['Stock insuficiente para los productos que consumen '.implode(' y ', $stockSourceNames).'.'],
+                'stock_sources' => $stockSourceNames,
+            ]);
         }
 
         return [

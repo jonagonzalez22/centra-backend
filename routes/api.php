@@ -272,6 +272,8 @@ Route::prefix('v1')->group(function () {
                 Route::post('{budget}/issue', [BudgetController::class, 'issue'])->middleware('permission:budgets.issue');
                 Route::post('{budget}/convert', [BudgetController::class, 'convert'])
                     ->middleware(['feature:orders', 'permission:budgets.convert', 'permission:orders.create']);
+                Route::post('{budget}/convert-to-sale', [BudgetController::class, 'convertToSale'])
+                    ->middleware(['feature:pos', 'permission:budgets.convert', 'permission:pos.create']);
                 Route::post('{budget}/revise', [BudgetController::class, 'revise'])->middleware('permission:budgets.update');
                 Route::post('{budget}/abandon', [BudgetController::class, 'abandon'])->middleware('permission:budgets.update');
                 Route::patch('{budget}/customer', [BudgetController::class, 'associateCustomer'])->middleware('permission:budgets.update');

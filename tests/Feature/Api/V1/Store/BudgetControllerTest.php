@@ -2,16 +2,19 @@
 
 use App\Models\Budget;
 use App\Models\BudgetRevision;
+use App\Models\CashSession;
 use App\Models\Category;
 use App\Models\CommercialOperation;
 use App\Models\Customer;
 use App\Models\Feature;
 use App\Models\InventoryMovement;
 use App\Models\OperationPayment;
+use App\Models\PaymentMethod;
 use App\Models\Plan;
 use App\Models\PriceList;
 use App\Models\Product;
 use App\Models\Store;
+use App\Models\StorePaymentMethod;
 use App\Models\User;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -83,6 +86,38 @@ function enableBudgetConversionAccess(object $test): void
     $test->user->givePermissionTo(['budgets.convert', 'orders.create']);
     Store::clearFeatureCache();
     $test->store->unsetRelation('plan');
+}
+
+function enableBudgetSaleConversionAccess(object $test): void
+{
+    $pos = Feature::firstOrCreate(['code' => 'pos'], ['name' => 'Punto de venta']);
+    $test->store->plan->features()->syncWithoutDetaching([$pos->id => ['limit_value' => null]]);
+    foreach (['budgets.convert', 'pos.create'] as $name) {
+        Permission::firstOrCreate(['name' => $name, 'guard_name' => 'web']);
+    }
+    $test->user->givePermissionTo(['budgets.convert', 'pos.create']);
+    Store::clearFeatureCache();
+    $test->store->unsetRelation('plan');
+}
+
+function openBudgetSaleCash(object $test): StorePaymentMethod
+{
+    $method = PaymentMethod::factory()->create(['name' => 'Efectivo', 'code' => 'cash', 'is_active' => true]);
+    $storeMethod = StorePaymentMethod::factory()->create([
+        'store_id' => $test->store->id,
+        'payment_method_id' => $method->id,
+    ]);
+    CashSession::create([
+        'store_id' => $test->store->id,
+        'user_id' => $test->user->id,
+        'business_date' => now($test->store->timezone)->toDateString(),
+        'status' => 'open',
+        'opening_amount' => '0.00',
+        'expected_amount' => '0.00',
+        'opened_at' => now(),
+    ]);
+
+    return $storeMethod;
 }
 
 function issuedCustomerBudgetForConversion(object $test, array $overrides = []): Budget
@@ -158,6 +193,135 @@ test('budget conversion endpoint creates an order and is idempotent over HTTP', 
         ->assertJsonPath('data.converted_revision.revision_number', 1);
 });
 
+test('budget sale conversion preserves the issued snapshot, records payment and is idempotent', function () {
+    enableBudgetSaleConversionAccess($this);
+    $this->product->update(['stock' => '10.0000', 'price' => '100.00']);
+    $budget = Budget::findOrFail($this->withToken($this->token)->postJson('/api/v1/store/budgets', budgetApiPayload($this->product))->assertCreated()->json('data.id'));
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/issue")->assertOk();
+    $item = $budget->fresh('currentIssuedRevision.items')->currentIssuedRevision->items->sole();
+    $this->product->update(['price' => '250.00']);
+    $cash = openBudgetSaleCash($this);
+
+    $first = $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert-to-sale", [
+        'payments' => [['store_payment_method_id' => $cash->id, 'amount' => $item->line_total]],
+    ])->assertCreated()
+        ->assertJsonPath('data.already_converted', false)
+        ->assertJsonPath('data.operation.type', 'sale')
+        ->assertJsonPath('data.operation.status', 'confirmed')
+        ->assertJsonPath('data.budget.conversion_type', 'sale');
+
+    expect((float) $first->json('data.operation.total'))->toBe((float) $item->line_total);
+
+    $saleId = $first->json('data.sale_id');
+    $sale = CommercialOperation::findOrFail($saleId);
+    expect($sale->items()->sole()->price)->toBe('100.00')
+        ->and($sale->customer_id)->toBeNull()
+        ->and($sale->customer_display_name)->toBe('Cliente ocasional')
+        ->and($this->product->fresh()->stock)->toBe('8.7500')
+        ->and(CashSession::query()->sole()->fresh()->expected_amount)->toBe($item->line_total);
+    expect((float) $sale->payments()->sum('amount'))->toBe((float) $item->line_total);
+
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert-to-sale", [
+        'payments' => [['store_payment_method_id' => $cash->id, 'amount' => $item->line_total]],
+    ])->assertOk()
+        ->assertJsonPath('data.already_converted', true)
+        ->assertJsonPath('data.sale_id', $saleId);
+
+    expect(CommercialOperation::where('type', 'sale')->count())->toBe(1)
+        ->and(OperationPayment::count())->toBe(1)
+        ->and($budget->fresh()->events()->where('event_type', 'converted')->count())->toBe(1);
+});
+
+test('budget sale conversion rejects a payment that does not exactly cover the snapshot total', function () {
+    enableBudgetSaleConversionAccess($this);
+    $this->product->update(['stock' => '10.0000']);
+    $budget = Budget::findOrFail($this->withToken($this->token)->postJson('/api/v1/store/budgets', budgetApiPayload($this->product))->assertCreated()->json('data.id'));
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/issue")->assertOk();
+    $cash = openBudgetSaleCash($this);
+
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert-to-sale", [
+        'payments' => [['store_payment_method_id' => $cash->id, 'amount' => '1.00']],
+    ])->assertUnprocessable()->assertJsonValidationErrors('payments');
+
+    expect(CommercialOperation::count())->toBe(0)
+        ->and(OperationPayment::count())->toBe(0)
+        ->and($this->product->fresh()->stock)->toBe('10.0000')
+        ->and($budget->fresh()->status)->toBe(Budget::STATUS_ISSUED);
+});
+
+test('budget sale conversion keeps the stock 422 contract without commercial side effects', function () {
+    enableBudgetSaleConversionAccess($this);
+    $this->product->update(['stock' => '1.0000']);
+    $budget = Budget::findOrFail($this->withToken($this->token)->postJson('/api/v1/store/budgets', budgetApiPayload($this->product))->assertCreated()->json('data.id'));
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/issue")->assertOk();
+    $cash = openBudgetSaleCash($this);
+    $total = $budget->fresh('currentIssuedRevision')->currentIssuedRevision->total;
+
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert-to-sale", [
+        'payments' => [['store_payment_method_id' => $cash->id, 'amount' => $total]],
+    ])->assertUnprocessable()
+        ->assertJsonValidationErrors('items')
+        ->assertJsonPath('errors.stock_sources', [$this->product->name]);
+
+    expect(CommercialOperation::count())->toBe(0)
+        ->and(OperationPayment::count())->toBe(0)
+        ->and($this->product->fresh()->stock)->toBe('1.0000')
+        ->and($budget->fresh()->status)->toBe(Budget::STATUS_ISSUED);
+});
+
+test('budget sale conversion rolls back when cash is not open or a payment reference is missing', function () {
+    enableBudgetSaleConversionAccess($this);
+    $this->product->update(['stock' => '10.0000']);
+    $budget = Budget::findOrFail($this->withToken($this->token)->postJson('/api/v1/store/budgets', budgetApiPayload($this->product))->assertCreated()->json('data.id'));
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/issue")->assertOk();
+    $total = $budget->fresh('currentIssuedRevision')->currentIssuedRevision->total;
+    $transfer = PaymentMethod::factory()->create(['code' => 'transfer', 'is_active' => true]);
+    $method = StorePaymentMethod::factory()->requiresReference()->create([
+        'store_id' => $this->store->id,
+        'payment_method_id' => $transfer->id,
+    ]);
+
+    $payload = ['payments' => [['store_payment_method_id' => $method->id, 'amount' => $total]]];
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert-to-sale", $payload)
+        ->assertUnprocessable()->assertJsonValidationErrors('cash_session');
+
+    CashSession::create([
+        'store_id' => $this->store->id,
+        'user_id' => $this->user->id,
+        'business_date' => now($this->store->timezone)->toDateString(),
+        'status' => 'open',
+        'opening_amount' => '0.00',
+        'expected_amount' => '0.00',
+        'opened_at' => now(),
+    ]);
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert-to-sale", $payload)
+        ->assertUnprocessable()->assertJsonValidationErrors('reference');
+
+    expect(CommercialOperation::count())->toBe(0)
+        ->and(OperationPayment::count())->toBe(0)
+        ->and($this->product->fresh()->stock)->toBe('10.0000')
+        ->and($budget->fresh()->status)->toBe(Budget::STATUS_ISSUED);
+});
+
+test('budget sale conversion rejects a budget already converted to an order', function () {
+    enableBudgetConversionAccess($this);
+    enableBudgetSaleConversionAccess($this);
+    $budget = issuedCustomerBudgetForConversion($this);
+    $deliveryDate = now($this->store->timezone)->addDay()->toDateString();
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert", [
+        'requested_delivery_date' => $deliveryDate,
+    ])->assertCreated();
+    $cash = openBudgetSaleCash($this);
+
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$budget->id}/convert-to-sale", [
+        'payments' => [['store_payment_method_id' => $cash->id, 'amount' => '125.00']],
+    ])->assertUnprocessable()->assertJsonValidationErrors('budget');
+
+    expect(CommercialOperation::count())->toBe(1)
+        ->and(OperationPayment::count())->toBe(0)
+        ->and($budget->fresh()->conversion_type)->toBe('order');
+});
+
 test('budget conversion endpoint rejects invalid delivery dates and keeps the budget unchanged', function () {
     enableBudgetConversionAccess($this);
     $budget = issuedCustomerBudgetForConversion($this);
@@ -186,6 +350,19 @@ test('budget conversion endpoint rejects expired budgets, drafts, occasional rec
     $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$draft->id}/convert", ['requested_delivery_date' => $date])
         ->assertUnprocessable()->assertJsonValidationErrors('revision');
 
+    enableBudgetSaleConversionAccess($this);
+    $this->user->unsetRelation('store');
+    $this->app['auth']->forgetGuards();
+    $cash = openBudgetSaleCash($this);
+    $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$draft->id}/convert-to-sale", [
+        'payments' => [['store_payment_method_id' => $cash->id, 'amount' => '125.00']],
+    ])->assertUnprocessable()->assertJsonValidationErrors('revision');
+    expect(CommercialOperation::count())->toBe(0)
+        ->and(OperationPayment::count())->toBe(0)
+        ->and($draft->fresh()->status)->toBe(Budget::STATUS_ISSUED)
+        ->and($this->product->fresh()->stock)->toBe('10.0000')
+        ->and($this->product->fresh()->stock_reserved)->toBe('0.0000');
+
     $occasional = $this->withToken($this->token)->postJson('/api/v1/store/budgets', budgetApiPayload($this->product, [
         'valid_until' => $date,
     ]))->assertCreated();
@@ -197,7 +374,9 @@ test('budget conversion endpoint rejects expired budgets, drafts, occasional rec
     $insufficient = issuedCustomerBudgetForConversion($this);
     $this->product->update(['stock' => '1.0000']);
     $this->withToken($this->token)->postJson("/api/v1/store/budgets/{$insufficient->id}/convert", ['requested_delivery_date' => $date])
-        ->assertUnprocessable()->assertJsonValidationErrors('items');
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors('items')
+        ->assertJsonPath('errors.stock_sources', [$this->product->name]);
     expect(CommercialOperation::count())->toBe(0)->and($this->product->fresh()->stock_reserved)->toBe('0.0000');
 });
 
