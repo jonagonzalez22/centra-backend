@@ -6,7 +6,6 @@ use App\Models\CashSession;
 use App\Models\CommercialOperation;
 use App\Models\CommercialOperationEvent;
 use App\Models\OperationPayment;
-use App\Models\RouteStopCollection;
 use App\Models\StorePaymentMethod;
 use App\Models\User;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -15,7 +14,10 @@ use Illuminate\Validation\ValidationException;
 
 class PaymentReversalService
 {
-    public function __construct(private readonly PaymentReversalEligibility $eligibility) {}
+    public function __construct(
+        private readonly PaymentReversalEligibility $eligibility,
+        private readonly ReceivedPaymentVisibilityService $paymentVisibility,
+    ) {}
 
     public function reverse(string $paymentId, array $data, User $user): OperationPayment
     {
@@ -41,6 +43,12 @@ class PaymentReversalService
                 ->lockForUpdate()
                 ->firstOrFail();
 
+            $routeCollection = $this->paymentVisibility->routeCollectionForUpdate($payment);
+            if (! $user->hasRole('STORE_ADMIN')
+                && ! $this->paymentVisibility->isOwnedBy($payment, $routeCollection, $user)) {
+                throw (new ModelNotFoundException)->setModel(OperationPayment::class, [$paymentId]);
+            }
+
             $operation->payments()->orderBy('id')->lockForUpdate()->get();
 
             $paymentMethod = StorePaymentMethod::forStore($operation->store_id)
@@ -53,10 +61,7 @@ class PaymentReversalService
                 ->lockForUpdate()
                 ->first();
 
-            $hasDirectRouteLink = RouteStopCollection::query()
-                ->where('operation_payment_id', $payment->id)
-                ->lockForUpdate()
-                ->exists();
+            $hasDirectRouteLink = $routeCollection?->operation_payment_id === $payment->id;
 
             $decision = $this->eligibility->evaluate($payment, $operation, $session, $hasDirectRouteLink);
             if (! $decision['allowed']) {

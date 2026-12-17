@@ -10,13 +10,17 @@ use App\Models\OperationPayment;
 use App\Models\Product;
 use App\Models\User;
 use App\Support\QuantityMath;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class CancelSaleService
 {
-    public function __construct(private readonly InventoryValuationService $inventoryValuationService) {}
+    public function __construct(
+        private readonly InventoryValuationService $inventoryValuationService,
+        private readonly ReceivedPaymentVisibilityService $paymentVisibility,
+    ) {}
 
     public function cancel(
         CommercialOperation $sale,
@@ -49,6 +53,9 @@ class CancelSaleService
                 ]);
             }
 
+            // Ownership applies only to the payments this cancellation will reverse.
+            $this->ensurePaymentOwnership($payments->where('status', 'active'), $user);
+
             $sessions = $this->lockAndValidateCashSessions($payments, $user->store_id);
             $restoredStock = $this->restoreStock($sale, $user->store_id, $user);
 
@@ -78,6 +85,33 @@ class CancelSaleService
 
             return $sale->fresh();
         });
+    }
+
+    /**
+     * The cancellation can only reverse the active payments locked above. Route
+     * collections take precedence because their declarant is the collector.
+     *
+     * @param  Collection<int, OperationPayment>  $payments
+     */
+    private function ensurePaymentOwnership(Collection $payments, User $user): void
+    {
+        if ($user->hasRole('STORE_ADMIN') || $payments->isEmpty()) {
+            return;
+        }
+
+        $routeCollections = $this->paymentVisibility->lockRouteCollections($payments);
+
+        $hasForeignOrUnknownPayment = $payments->contains(function (OperationPayment $payment) use ($routeCollections, $user): bool {
+            $legacyRouteId = data_get($payment->payment_details, 'route_stop_collection_id');
+            $routeCollection = $routeCollections->get($payment->id)
+                ?? ($legacyRouteId ? $routeCollections->get($legacyRouteId) : null);
+
+            return ! $this->paymentVisibility->isOwnedBy($payment, $routeCollection, $user);
+        });
+
+        if ($hasForeignOrUnknownPayment) {
+            throw new AuthorizationException;
+        }
     }
 
     /**

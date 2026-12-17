@@ -361,6 +361,92 @@ test('payments view permission does not allow reversal', function () {
     reversePayment($this, $payment, [], $viewerToken)->assertForbidden();
 });
 
+test('a non administrator can reverse their own payment on an order created by another user', function () {
+    $creator = User::factory()->create(['store_id' => $this->store->id]);
+    $operator = User::factory()->create(['store_id' => $this->store->id]);
+    $operator->assignRole('STORE_USER');
+    $operator->givePermissionTo(['payments.view', 'payments.reverse']);
+    $token = $operator->createToken('payment-owner')->plainTextToken;
+    $order = reversalOrder($this, ['user_id' => $creator->id]);
+    $payment = reversalPayment($this, $order, ['registered_by' => $operator->id]);
+
+    reversePayment($this, $payment, [], $token)->assertOk()
+        ->assertJsonPath('data.id', $payment->id)
+        ->assertJsonPath('data.status', 'reversed');
+
+    expect($payment->fresh()->reversed_by)->toBe($operator->id)
+        ->and($order->fresh()->pending_balance)->toBe(1000.0);
+});
+
+test('a non administrator receives not found when attempting to reverse another users payment', function () {
+    $operator = User::factory()->create(['store_id' => $this->store->id]);
+    $operator->assignRole('STORE_USER');
+    $operator->givePermissionTo(['payments.view', 'payments.reverse']);
+    $token = $operator->createToken('payment-non-owner')->plainTextToken;
+    $owner = User::factory()->create(['store_id' => $this->store->id]);
+    $order = reversalOrder($this);
+    $payment = reversalPayment($this, $order, ['registered_by' => $owner->id]);
+
+    reversePayment($this, $payment, [], $token)->assertNotFound();
+
+    expect($payment->fresh()->status)->toBe('active')
+        ->and((float) $this->session->fresh()->expected_amount)->toBe(1500.0)
+        ->and($order->fresh()->pending_balance)->toBe(700.0)
+        ->and(CommercialOperationEvent::where('event_type', 'payment_reversed')->count())->toBe(0);
+});
+
+test('a non administrator cannot reverse a payment with unknown ownership or a route declarant mismatch', function (string $kind) {
+    $operator = User::factory()->create(['store_id' => $this->store->id]);
+    $operator->assignRole('STORE_USER');
+    $operator->givePermissionTo(['payments.view', 'payments.reverse']);
+    $token = $operator->createToken('payment-owner-check')->plainTextToken;
+    $order = reversalOrder($this);
+    $attributes = ['registered_by' => $operator->id];
+
+    if ($kind === 'unknown') {
+        $attributes['payment_details'] = [
+            'origin' => 'manual_collection',
+            'route_stop_collection_id' => 'missing-legacy-collection',
+        ];
+    } else {
+        $declaredBy = User::factory()->create(['store_id' => $this->store->id]);
+        $route = DeliveryRoute::factory()->create([
+            'store_id' => $this->store->id,
+            'vehicle_id' => Vehicle::factory()->forStore($this->store),
+            'driver_id' => $this->user->id,
+        ]);
+        $stop = RouteStop::factory()->create(['route_id' => $route->id, 'order_id' => $order->id]);
+        $attributes['payment_details'] = ['origin' => 'manual_collection'];
+        $payment = reversalPayment($this, $order, $attributes);
+        RouteStopCollection::factory()->create([
+            'store_id' => $this->store->id,
+            'route_stop_id' => $stop->id,
+            'commercial_operation_id' => $order->id,
+            'store_payment_method_id' => $this->cashMethod->id,
+            'operation_payment_id' => $payment->id,
+            'declared_by' => $declaredBy->id,
+            'declared_at' => now(),
+        ]);
+    }
+
+    $payment ??= reversalPayment($this, $order, $attributes);
+
+    reversePayment($this, $payment, [], $token)->assertNotFound();
+
+    expect($payment->fresh()->status)->toBe('active')
+        ->and((float) $this->session->fresh()->expected_amount)->toBe(1500.0)
+        ->and(CommercialOperationEvent::where('event_type', 'payment_reversed')->count())->toBe(0);
+})->with(['unknown owner' => ['unknown'], 'route declarant' => ['route']]);
+
+test('an administrator can reverse an eligible payment registered by another user', function () {
+    $owner = User::factory()->create(['store_id' => $this->store->id]);
+    $payment = reversalPayment($this, reversalOrder($this), ['registered_by' => $owner->id]);
+
+    reversePayment($this, $payment)->assertOk()
+        ->assertJsonPath('data.status', 'reversed')
+        ->assertJsonPath('data.reversed_by.id', $this->user->id);
+});
+
 test('keeps reversed payments visible in received payments', function () {
     $payment = reversalPayment($this, reversalOrder($this));
     reversePayment($this, $payment)->assertOk();

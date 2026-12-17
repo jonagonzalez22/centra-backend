@@ -16,6 +16,7 @@ uses(RefreshDatabase::class);
 beforeEach(function () {
     app()[PermissionRegistrar::class]->forgetCachedPermissions();
     Role::create(['name' => 'STORE_ADMIN', 'guard_name' => 'web']);
+    Role::create(['name' => 'STORE_USER', 'guard_name' => 'web']);
     foreach (['sales_history.view', 'sales_history.print', 'sales.cancel'] as $permission) {
         Permission::create(['name' => $permission, 'guard_name' => 'web']);
     }
@@ -186,4 +187,44 @@ test('sales history combines filters, sorting, pagination and safely defaults an
         ->getJson('/api/v1/store/sales?operation_number=V-FILTER&sort_direction=invalid')
         ->assertOk()
         ->assertJsonPath('data.items.0.id', $newMatch->id);
+});
+
+test('a non administrator only sees their own sales, including cancelled sales', function () {
+    $owner = User::factory()->create(['store_id' => $this->store->id]);
+    $owner->assignRole('STORE_USER');
+    $owner->givePermissionTo(['sales_history.view', 'sales_history.print']);
+    $own = saleHistoryOperation($this->store, ['user_id' => $owner->id, 'status' => 'cancelled']);
+    $other = saleHistoryOperation($this->store);
+    CommercialOperation::factory()->create([
+        'store_id' => $this->store->id,
+        'user_id' => User::factory()->create(['store_id' => $this->store->id])->id,
+        'type' => 'order',
+    ]);
+
+    $this->actingAs($owner, 'sanctum')->getJson('/api/v1/store/sales?per_page=1&page=1')
+        ->assertOk()
+        ->assertJsonPath('data.total', 1)
+        ->assertJsonPath('data.items.0.id', $own->id)
+        ->assertJsonMissing(['id' => $other->id]);
+});
+
+test('a non administrator receives not found for another user sale detail and receipt', function () {
+    $owner = User::factory()->create(['store_id' => $this->store->id]);
+    $owner->assignRole('STORE_USER');
+    $owner->givePermissionTo(['sales_history.view', 'sales_history.print']);
+    $other = saleHistoryOperation($this->store);
+
+    $this->actingAs($owner, 'sanctum')->getJson("/api/v1/store/sales/{$other->id}")->assertNotFound();
+    $this->actingAs($owner, 'sanctum')->getJson("/api/v1/store/sales/{$other->id}/receipt")->assertNotFound();
+});
+
+test('an administrator retains visibility over every sale in their store', function () {
+    $own = saleHistoryOperation($this->store, ['user_id' => $this->user->id]);
+    $other = saleHistoryOperation($this->store);
+
+    $this->actingAs($this->user, 'sanctum')->getJson('/api/v1/store/sales?per_page=20')
+        ->assertOk()
+        ->assertJsonPath('data.total', 2)
+        ->assertJsonFragment(['id' => $own->id])
+        ->assertJsonFragment(['id' => $other->id]);
 });

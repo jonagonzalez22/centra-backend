@@ -10,6 +10,7 @@ use App\Models\OperationPayment;
 use App\Models\PaymentMethod;
 use App\Models\Plan;
 use App\Models\Product;
+use App\Models\RouteStopCollection;
 use App\Models\Store;
 use App\Models\StorePaymentMethod;
 use App\Models\User;
@@ -24,6 +25,7 @@ uses(RefreshDatabase::class);
 beforeEach(function () {
     app()[PermissionRegistrar::class]->forgetCachedPermissions();
     Role::create(['name' => 'STORE_ADMIN', 'guard_name' => 'web']);
+    Role::create(['name' => 'STORE_USER', 'guard_name' => 'web']);
     foreach (['sales_history.view', 'sales_history.print', 'sales.cancel'] as $permission) {
         Permission::create(['name' => $permission, 'guard_name' => 'web']);
     }
@@ -263,4 +265,86 @@ test('requires a detail for other and rejects a second cancellation', function (
         ->putJson("/api/v1/store/sales/{$sale->id}/cancel", ['reason_code' => 'pricing_error'])
         ->assertUnprocessable()
         ->assertJsonValidationErrors('status');
+});
+
+test('a non administrator can cancel their own sale only when every active payment is theirs', function () {
+    $owner = User::factory()->create(['store_id' => $this->store->id]);
+    $owner->assignRole('STORE_USER');
+    $owner->givePermissionTo('sales.cancel');
+    [$sale] = saleForCancellation($this->store, $owner);
+    $session = openCashSessionForSale($owner, ['expected_amount' => 1100]);
+    paymentForSale($sale, paymentMethodForSale($this->store, 'cash'), $session, 100);
+
+    $this->actingAs($owner, 'sanctum')
+        ->putJson("/api/v1/store/sales/{$sale->id}/cancel", ['reason_code' => 'pricing_error'])
+        ->assertOk();
+});
+
+test('a non administrator cannot cancel another user sale', function () {
+    $owner = User::factory()->create(['store_id' => $this->store->id]);
+    $owner->assignRole('STORE_USER');
+    $owner->givePermissionTo('sales.cancel');
+    [$sale] = saleForCancellation($this->store, $this->user);
+
+    $this->actingAs($owner, 'sanctum')
+        ->putJson("/api/v1/store/sales/{$sale->id}/cancel", ['reason_code' => 'pricing_error'])
+        ->assertNotFound();
+});
+
+test('a non administrator cannot cancel a sale with an active foreign or unknown payment without side effects', function (?string $registeredBy) {
+    $owner = User::factory()->create(['store_id' => $this->store->id]);
+    $owner->assignRole('STORE_USER');
+    $owner->givePermissionTo('sales.cancel');
+    [$sale, $product] = saleForCancellation($this->store, $owner);
+    $session = openCashSessionForSale($owner, ['expected_amount' => 1100]);
+    $payment = paymentForSale($sale, paymentMethodForSale($this->store, 'cash'), $session, 100);
+    $payment->update(['registered_by' => $registeredBy === 'foreign'
+        ? User::factory()->create(['store_id' => $this->store->id])->id
+        : null]);
+
+    $this->actingAs($owner, 'sanctum')
+        ->putJson("/api/v1/store/sales/{$sale->id}/cancel", ['reason_code' => 'pricing_error'])
+        ->assertForbidden()
+        ->assertJsonPath('message', 'No se puede anular la venta.')
+        ->assertJsonPath('errors.sale.0', 'Esta venta requiere la intervención de un administrador de la tienda para poder anularse.');
+
+    expect($sale->fresh()->status)->toBe('confirmed')
+        ->and($payment->fresh()->status)->toBe('active')
+        ->and($product->fresh()->stock)->toBe('8.0000')
+        ->and((float) $session->fresh()->expected_amount)->toBe(1100.0)
+        ->and(CommercialOperationEvent::count())->toBe(0);
+})->with(['foreign payment' => ['foreign'], 'unknown payment' => [null]]);
+
+test('an administrator can cancel a sale with an active payment registered by another user', function () {
+    [$sale] = saleForCancellation($this->store, $this->user);
+    $session = openCashSessionForSale($this->user, ['expected_amount' => 1100]);
+    $payment = paymentForSale($sale, paymentMethodForSale($this->store, 'cash'), $session, 100);
+    $payment->update(['registered_by' => User::factory()->create(['store_id' => $this->store->id])->id]);
+
+    $this->actingAs($this->user, 'sanctum')
+        ->putJson("/api/v1/store/sales/{$sale->id}/cancel", ['reason_code' => 'pricing_error'])
+        ->assertOk();
+});
+
+test('a linked route collection declarant takes precedence over the payment registrant', function () {
+    $owner = User::factory()->create(['store_id' => $this->store->id]);
+    $owner->assignRole('STORE_USER');
+    $owner->givePermissionTo('sales.cancel');
+    [$sale] = saleForCancellation($this->store, $owner);
+    $session = openCashSessionForSale($owner, ['expected_amount' => 1100]);
+    $payment = paymentForSale($sale, paymentMethodForSale($this->store, 'cash'), $session, 100);
+    $collector = User::factory()->create(['store_id' => $this->store->id])->id;
+    $payment->update(['registered_by' => $owner->id]);
+    RouteStopCollection::factory()->create([
+        'store_id' => $this->store->id,
+        'commercial_operation_id' => $sale->id,
+        'store_payment_method_id' => $payment->store_payment_method_id,
+        'operation_payment_id' => $payment->id,
+        'declared_by' => $collector,
+        'declared_at' => now(),
+    ]);
+
+    $this->actingAs($owner, 'sanctum')
+        ->putJson("/api/v1/store/sales/{$sale->id}/cancel", ['reason_code' => 'pricing_error'])
+        ->assertForbidden();
 });

@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\OperationPayment;
 use App\Models\RouteStopCollection;
+use App\Models\User;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
 
@@ -11,19 +12,21 @@ class ReceivedPaymentQueryService
 {
     private const EXPLICIT_ORIGINS = ['pos_sale', 'order_deposit', 'manual_collection'];
 
-    public function paginate(string $storeId, array $filters): LengthAwarePaginator
+    public function __construct(private readonly ReceivedPaymentVisibilityService $visibility) {}
+
+    public function paginate(User $actor, array $filters): LengthAwarePaginator
     {
-        $payments = OperationPayment::query()
-            ->whereHas('operation', fn (Builder $query) => $query->forStore($storeId))
+        $storeId = $actor->store_id;
+        $payments = $this->visibility->queryFor($actor)
             ->with([
                 'operation.customer',
                 'cashSession',
                 'storePaymentMethod.paymentMethod',
                 'registeredBy',
                 'reversedBy',
-                'routeStopCollection.routeStop.route.driver',
-                'routeStopCollection.declaredBy',
-                'routeStopCollection.verifiedBy',
+                'routeStopCollection' => fn ($route) => $route
+                    ->forStore($storeId)
+                    ->with(['routeStop.route.driver', 'declaredBy', 'verifiedBy']),
             ])
             ->when($filters['date_from'] ?? null, fn (Builder $query, string $date) => $query->whereDate('operation_payments.created_at', '>=', $date))
             ->when($filters['date_to'] ?? null, fn (Builder $query, string $date) => $query->whereDate('operation_payments.created_at', '<=', $date))
@@ -38,21 +41,7 @@ class ReceivedPaymentQueryService
             ->when($filters['status'] ?? null, fn (Builder $query, string $status) => $query->where('status', $status));
 
         if ($collectorId = $filters['collected_by'] ?? null) {
-            $payments->where(function (Builder $query) use ($collectorId): void {
-                // Route payments are collected by the declarant, never by the payment registrar.
-                $query->where(function (Builder $normalPayments) use ($collectorId): void {
-                    $normalPayments->where('operation_payments.registered_by', $collectorId)
-                        ->whereDoesntHave('routeStopCollection')
-                        ->whereNull('payment_details->route_stop_collection_id');
-                })
-                    ->orWhereHas('routeStopCollection', fn (Builder $route) => $route->where('declared_by', $collectorId))
-                    ->orWhereIn('id', function ($subquery) use ($collectorId): void {
-                        $subquery->select('operation_payment_id')
-                            ->from('route_stop_collections')
-                            ->where('declared_by', $collectorId)
-                            ->whereNotNull('operation_payment_id');
-                    });
-            });
+            $this->visibility->applyCollectorFilter($payments, $collectorId, $storeId);
         }
 
         if (isset($filters['origin'])) {
@@ -64,7 +53,7 @@ class ReceivedPaymentQueryService
             ->orderByDesc('operation_payments.id')
             ->paginate($filters['per_page'] ?? 15);
 
-        $this->hydrateLegacyRouteCollections($paginator);
+        $this->hydrateLegacyRouteCollections($paginator, $storeId);
 
         return $paginator;
     }
@@ -94,7 +83,7 @@ class ReceivedPaymentQueryService
         $query->where('payment_details->origin', $origin);
     }
 
-    private function hydrateLegacyRouteCollections(LengthAwarePaginator $paginator): void
+    private function hydrateLegacyRouteCollections(LengthAwarePaginator $paginator, string $storeId): void
     {
         $legacyIds = collect($paginator->items())
             ->filter(fn (OperationPayment $payment) => $payment->routeStopCollection === null)
@@ -108,6 +97,7 @@ class ReceivedPaymentQueryService
         }
 
         $collections = RouteStopCollection::query()
+            ->forStore($storeId)
             ->whereIn('id', $legacyIds)
             ->with(['routeStop.route.driver', 'declaredBy', 'verifiedBy'])
             ->get()

@@ -10,25 +10,40 @@ use App\Http\Resources\CommercialOperationResource;
 use App\Models\CommercialOperation;
 use App\Models\CommercialOperationEvent;
 use App\Services\CancelSaleService;
+use App\Services\SaleHistoryVisibilityService;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class SaleHistoryController extends Controller
 {
-    public function cancel(CancelSaleRequest $request, CancelSaleService $service, string $id): JsonResponse
-    {
-        $sale = $this->saleForStore($request, $id, []);
+    public function cancel(
+        CancelSaleRequest $request,
+        CancelSaleService $service,
+        SaleHistoryVisibilityService $visibility,
+        string $id
+    ): JsonResponse {
+        $sale = $visibility->findFor($request->user(), $id);
 
         if (! $sale) {
             return $this->notFound();
         }
 
-        $sale = $service->cancel(
-            $sale,
-            $request->validated('reason_code'),
-            $request->validated('reason_note'),
-            $request->user()
-        );
+        try {
+            $sale = $service->cancel(
+                $sale,
+                $request->validated('reason_code'),
+                $request->validated('reason_note'),
+                $request->user()
+            );
+        } catch (AuthorizationException) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'No se puede anular la venta.',
+                'data' => null,
+                'errors' => ['sale' => ['Esta venta requiere la intervención de un administrador de la tienda para poder anularse.']],
+            ], 403);
+        }
         $sale->load(['customer.addresses.locality', 'user', 'items.product', 'payments.storePaymentMethod.paymentMethod']);
         $sale->loadSum('activePayments', 'amount');
 
@@ -40,14 +55,12 @@ class SaleHistoryController extends Controller
         ]);
     }
 
-    public function index(ListCommercialOperationsRequest $request): JsonResponse
+    public function index(ListCommercialOperationsRequest $request, SaleHistoryVisibilityService $visibility): JsonResponse
     {
-        $storeId = $request->user()->store_id;
         $sortDirection = strtolower((string) $request->input('sort_direction', 'desc'));
         $sortDirection = in_array($sortDirection, ['asc', 'desc'], true) ? $sortDirection : 'desc';
 
-        $sales = CommercialOperation::forStore($storeId)
-            ->byType('sale')
+        $sales = $visibility->queryFor($request->user())
             ->with(['customer.addresses.locality', 'user', 'items', 'payments.storePaymentMethod'])
             ->withSum('activePayments', 'amount')
             ->when($request->filled('status'), fn ($query) => $query->byStatus($request->status))
@@ -70,9 +83,9 @@ class SaleHistoryController extends Controller
         ]);
     }
 
-    public function show(Request $request, string $id): JsonResponse
+    public function show(Request $request, SaleHistoryVisibilityService $visibility, string $id): JsonResponse
     {
-        $sale = $this->saleForStore($request, $id, [
+        $sale = $visibility->findFor($request->user(), $id, [
             'customer.addresses.locality', 'user', 'items.product', 'payments.storePaymentMethod.paymentMethod',
         ]);
 
@@ -91,9 +104,9 @@ class SaleHistoryController extends Controller
         ]);
     }
 
-    public function receipt(Request $request, string $id): JsonResponse
+    public function receipt(Request $request, SaleHistoryVisibilityService $visibility, string $id): JsonResponse
     {
-        $sale = $this->saleForStore($request, $id, [
+        $sale = $visibility->findFor($request->user(), $id, [
             'store', 'customer', 'user',
             'items' => fn ($query) => $query->with('product.stockMeasurementUnit')->orderBy('created_at')->orderBy('id'),
             'payments' => fn ($query) => $query->orderBy('created_at')->orderBy('id'),
@@ -110,14 +123,6 @@ class SaleHistoryController extends Controller
             'data' => CommercialOperationReceiptResource::make($sale),
             'errors' => null,
         ]);
-    }
-
-    private function saleForStore(Request $request, string $id, array $with): ?CommercialOperation
-    {
-        return CommercialOperation::forStore($request->user()->store_id)
-            ->byType('sale')
-            ->with($with)
-            ->find($id);
     }
 
     private function cancellationHistory(CommercialOperation $sale): array

@@ -12,6 +12,7 @@ use App\Models\Store;
 use App\Models\StorePaymentMethod;
 use App\Models\User;
 use App\Models\Vehicle;
+use App\Services\ReceivedPaymentVisibilityService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
@@ -197,6 +198,118 @@ test('store user with payments view permission can consult received payments', f
         ->assertOk();
 });
 
+test('non administrators only see payments they registered, including their own reversed payments', function (): void {
+    $userA = User::factory()->create(['store_id' => $this->store->id]);
+    $userA->assignRole('STORE_USER');
+    $userA->givePermissionTo('payments.view');
+    $userB = User::factory()->create(['store_id' => $this->store->id]);
+    $userB->assignRole('STORE_USER');
+    $userB->givePermissionTo('payments.view');
+    $userC = User::factory()->create(['store_id' => $this->store->id]);
+    $userC->assignRole('STORE_USER');
+    $userC->givePermissionTo('payments.view');
+
+    $operationByA = receivedPaymentOperation($this->store, ['user_id' => $userA->id, 'type' => 'order']);
+    $paymentB = receivedPayment($operationByA, $this->method, ['registered_by' => $userB->id, 'payment_details' => ['origin' => 'order_deposit']]);
+    $paymentC = receivedPayment($operationByA, $this->method, ['registered_by' => $userC->id, 'payment_details' => ['origin' => 'manual_collection']]);
+    $reversedB = receivedPayment($operationByA, $this->method, [
+        'registered_by' => $userB->id,
+        'status' => 'reversed',
+        'reversed_by' => $userC->id,
+        'reversed_at' => now(),
+        'payment_details' => ['origin' => 'manual_collection'],
+    ]);
+    $unknownOwner = receivedPayment(receivedPaymentOperation($this->store), $this->method, ['registered_by' => null]);
+
+    $this->actingAs($userB, 'sanctum')->getJson('/api/v1/store/received-payments?per_page=1&page=1')
+        ->assertOk()
+        ->assertJsonPath('data.total', 2)
+        ->assertJsonPath('data.last_page', 2);
+    $this->actingAs($userB, 'sanctum')->getJson('/api/v1/store/received-payments?per_page=20')
+        ->assertOk()
+        ->assertJsonFragment(['id' => $paymentB->id])
+        ->assertJsonMissing(['id' => $paymentC->id])
+        ->assertJsonMissing(['id' => $unknownOwner->id]);
+    $this->actingAs($userB, 'sanctum')->getJson('/api/v1/store/received-payments?status=reversed')
+        ->assertOk()->assertJsonPath('data.total', 1)->assertJsonPath('data.items.0.id', $reversedB->id);
+    $this->actingAs($userC, 'sanctum')->getJson('/api/v1/store/received-payments')
+        ->assertOk()->assertJsonPath('data.total', 1)
+        ->assertJsonMissing(['id' => $paymentB->id]);
+    $this->actingAs($userA, 'sanctum')->getJson('/api/v1/store/received-payments')
+        ->assertOk()->assertJsonPath('data.total', 0);
+
+    $this->actingAs($this->user, 'sanctum')->getJson('/api/v1/store/received-payments?per_page=20')
+        ->assertOk()->assertJsonPath('data.total', 4)
+        ->assertJsonFragment(['id' => $paymentB->id])
+        ->assertJsonFragment(['id' => $paymentC->id])
+        ->assertJsonFragment(['id' => $unknownOwner->id]);
+});
+
+test('route collection declarant owns direct and legacy linked payments instead of registrar or verifier', function (): void {
+    $registrar = User::factory()->create(['store_id' => $this->store->id]);
+    $declarant = User::factory()->create(['store_id' => $this->store->id]);
+    $verifier = User::factory()->create(['store_id' => $this->store->id]);
+    foreach ([$registrar, $declarant, $verifier] as $actor) {
+        $actor->assignRole('STORE_USER');
+        $actor->givePermissionTo('payments.view');
+    }
+    $operation = receivedPaymentOperation($this->store, ['type' => 'order']);
+    $route = DeliveryRoute::factory()->create(['store_id' => $this->store->id, 'vehicle_id' => Vehicle::factory()->forStore($this->store)]);
+    $stop = RouteStop::factory()->create(['route_id' => $route->id, 'order_id' => $operation->id]);
+    $direct = receivedPayment($operation, $this->method, ['registered_by' => $registrar->id]);
+    RouteStopCollection::factory()->create([
+        'store_id' => $this->store->id,
+        'route_stop_id' => $stop->id,
+        'commercial_operation_id' => $operation->id,
+        'store_payment_method_id' => $this->method->id,
+        'operation_payment_id' => $direct->id,
+        'declared_by' => $declarant->id,
+        'verified_by' => $verifier->id,
+        'declared_at' => now(),
+        'verified_at' => now(),
+    ]);
+    $legacyCollection = RouteStopCollection::factory()->create([
+        'store_id' => $this->store->id,
+        'route_stop_id' => $stop->id,
+        'commercial_operation_id' => $operation->id,
+        'store_payment_method_id' => $this->method->id,
+        'declared_by' => $declarant->id,
+        'verified_by' => $verifier->id,
+        'declared_at' => now(),
+        'verified_at' => now(),
+    ]);
+    $legacy = receivedPayment($operation, $this->method, [
+        'registered_by' => $registrar->id,
+        'payment_details' => ['route_stop_collection_id' => $legacyCollection->id],
+    ]);
+
+    $this->actingAs($registrar, 'sanctum')->getJson('/api/v1/store/received-payments')
+        ->assertOk()->assertJsonPath('data.total', 0);
+    $this->actingAs($declarant, 'sanctum')->getJson('/api/v1/store/received-payments?per_page=20')
+        ->assertOk()->assertJsonPath('data.total', 2)
+        ->assertJsonFragment(['id' => $direct->id])
+        ->assertJsonFragment(['id' => $legacy->id]);
+    $this->actingAs($verifier, 'sanctum')->getJson('/api/v1/store/received-payments')
+        ->assertOk()->assertJsonPath('data.total', 0);
+});
+
+test('a linked route collection with no declarant never falls back to registered_by', function (): void {
+    $actor = User::factory()->create(['store_id' => $this->store->id]);
+    $payment = new OperationPayment([
+        'registered_by' => $actor->id,
+        'payment_details' => ['route_stop_collection_id' => 'historical-collection'],
+    ]);
+    $collection = new RouteStopCollection([
+        'store_id' => $this->store->id,
+        'declared_by' => null,
+    ]);
+
+    expect(app(ReceivedPaymentVisibilityService::class)->ownerIdFor($payment, $collection, $this->store->id))
+        ->toBeNull()
+        ->and(app(ReceivedPaymentVisibilityService::class)->isOwnedBy($payment, $collection, $actor))
+        ->toBeFalse();
+});
+
 test('lists enabled and historically used payment methods only for the current store', function (): void {
     $enabled = StorePaymentMethod::factory()->forStore($this->store)->create(['custom_name' => 'Efectivo tienda']);
     $historic = StorePaymentMethod::factory()->forStore($this->store)->disabled()->create(['custom_name' => 'Mercado Pago']);
@@ -271,4 +384,18 @@ test('filter options expose only distinct historical collectors for the current 
         ->assertOk()->assertJsonFragment(['id' => $sebastian->id, 'name' => 'Sebastian Rodriguez'])
         ->assertJsonFragment(['id' => $hector->id, 'name' => 'Hector Videla'])
         ->assertJsonMissing(['id' => $verifier->id])->assertJsonMissing(['id' => $outsider->id]);
+});
+
+test('non administrators receive no collector options while payment method options remain available', function (): void {
+    $viewer = User::factory()->create(['store_id' => $this->store->id]);
+    $viewer->assignRole('STORE_USER');
+    $viewer->givePermissionTo('payments.view');
+    $method = StorePaymentMethod::factory()->forStore($this->store)->create(['custom_name' => 'Método habilitado']);
+    $other = User::factory()->create(['store_id' => $this->store->id, 'name' => 'Cobrador ajeno']);
+    receivedPayment(receivedPaymentOperation($this->store), $method, ['registered_by' => $other->id]);
+
+    $this->actingAs($viewer, 'sanctum')->getJson('/api/v1/store/received-payments/filter-options')
+        ->assertOk()
+        ->assertJsonPath('data.collectors', [])
+        ->assertJsonFragment(['id' => $method->id, 'name' => 'Método habilitado', 'is_enabled' => true]);
 });
